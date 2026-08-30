@@ -7,7 +7,7 @@ use rand_distr::{Distribution, StandardNormal, uniform::SampleUniform};
 use super::Scalar;
 use super::cl_scaling::{
     BoxAffineScaling, cl_scaling_pair, max_feasible_step_component,
-    project_strictly_inside_component,
+    negate_if_hitting, project_strictly_inside_component,
 };
 use super::linalg::{
     AddDiagonalVectorInPlace, DenseMatrixFromFn, GeneralRankOneUpdate,
@@ -278,6 +278,31 @@ impl<F: Scalar + faer_traits::ComplexField> BoxAffineScaling<F> for Col<F> {
             self[i] = project_strictly_inside_component::<F>(
                 self[i], lower[i], upper[i], rstep,
             );
+        }
+    }
+
+    fn negate_hitting_components(
+        &mut self,
+        x: &Self,
+        lower: &Self,
+        upper: &Self,
+        tau: F,
+    ) {
+        let n = self.nrows();
+        assert_eq!(n, x.nrows(), "negate_hitting_components: x shape mismatch");
+        assert_eq!(
+            n,
+            lower.nrows(),
+            "negate_hitting_components: lower shape mismatch"
+        );
+        assert_eq!(
+            n,
+            upper.nrows(),
+            "negate_hitting_components: upper shape mismatch"
+        );
+        for i in 0..n {
+            self[i] =
+                negate_if_hitting::<F>(self[i], x[i], lower[i], upper[i], tau);
         }
     }
 }

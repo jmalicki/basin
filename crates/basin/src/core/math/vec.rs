@@ -4,7 +4,7 @@ use rand_distr::{Distribution, StandardNormal, uniform::SampleUniform};
 use super::Scalar;
 use super::cl_scaling::{
     BoxAffineScaling, cl_scaling_pair, max_feasible_step_component,
-    project_strictly_inside_component,
+    negate_if_hitting, project_strictly_inside_component,
 };
 use super::sample::{
     SampleStandardNormal, SampleUniformBox, assert_finite_box,
@@ -274,6 +274,31 @@ impl<F: Scalar> BoxAffineScaling<F> for Vec<F> {
             );
         }
     }
+
+    fn negate_hitting_components(
+        &mut self,
+        x: &Self,
+        lower: &Self,
+        upper: &Self,
+        tau: F,
+    ) {
+        let n = self.len();
+        assert_eq!(n, x.len(), "negate_hitting_components: x length mismatch");
+        assert_eq!(
+            n,
+            lower.len(),
+            "negate_hitting_components: lower length mismatch"
+        );
+        assert_eq!(
+            n,
+            upper.len(),
+            "negate_hitting_components: upper length mismatch"
+        );
+        for i in 0..n {
+            self[i] =
+                negate_if_hitting::<F>(self[i], x[i], lower[i], upper[i], tau);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -423,6 +448,19 @@ mod tests {
         let lower: Vec<f64> = vec![-1.0, -1.0];
         let upper: Vec<f64> = vec![1.0, 1.0];
         assert_eq!(x.max_feasible_step(&step, &lower, &upper), f64::INFINITY);
+    }
+
+    #[test]
+    fn negate_hitting_flips_only_binding_components() {
+        // x = 0, step = (1, 2), box [-1, 1]² → τ = 0.5 on component 1.
+        let x: Vec<f64> = vec![0.0, 0.0];
+        let mut step: Vec<f64> = vec![1.0, 2.0];
+        let lower: Vec<f64> = vec![-1.0, -1.0];
+        let upper: Vec<f64> = vec![1.0, 1.0];
+        let tau = x.max_feasible_step(&step, &lower, &upper);
+        step.negate_hitting_components(&x, &lower, &upper, tau);
+        assert!((step[0] - 1.0).abs() < 1e-12);
+        assert!((step[1] + 2.0).abs() < 1e-12);
     }
 
     #[test]

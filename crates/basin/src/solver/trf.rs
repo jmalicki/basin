@@ -1,9 +1,9 @@
 use crate::core::constraint::BoxConstraints;
 use crate::core::inner::InitialState;
 use crate::core::math::{
-    AddDiagonalVectorInPlace, BoxAffineScaling, Dot, GramMatrix,
-    LinearSolveSpd, MatTransposeVec, MaxDiagonal, NegInPlace, NormSquared,
-    Scalar, ScaledAdd,
+    AddDiagonalVectorInPlace, BoxAffineScaling, ComponentDivAssign, Dot,
+    GramMatrix, LinearSolveSpd, MatTransposeVec, MaxDiagonal, NegInPlace,
+    NormSquared, Scalar, ScaleInPlace, ScaledAdd,
 };
 use crate::core::problem::{Jacobian, Problem, Residual};
 use crate::core::solver::Solver;
@@ -63,6 +63,16 @@ use crate::core::termination::TerminationReason;
 ///   explicit trust-region radius `Δ` of BCL FIG.6.
 /// - Strict-interior step-back to keep iterates in the *open* box
 ///   (`D` is undefined on a finite face).
+/// - Optional bound handling behind
+///   [`with_reflection`](Self::with_reflection) (default **off**): BCL
+///   §2 / FIG.2, adapted to Nielsen `μ` in place of an explicit `Δ`.
+///   When the Newton step points at a finite face (even if Coleman–Li
+///   damping already shortened it so `τ_max ≥ 1`), contest (i) the
+///   feasible Newton step, (ii) a first-hit bounce, (iii) the free-set
+///   continuation (nearly-binding components of `h` zeroed), and
+///   (iv) the constrained Cauchy step along `-v ⊙ g`. Pick the trial
+///   with smallest `½‖r‖²`. (iii) and (iv) let free coordinates move
+///   while a subset of bounds are active.
 /// - First-order optimality termination via `‖v ⊙ Jᵀr‖_∞ ≤ tol_grad`.
 ///
 /// What it does **not** ship:
@@ -71,11 +81,6 @@ use crate::core::termination::TerminationReason;
 ///   solved each iteration. Adequate for small and medium dense and
 ///   sparse problems; large-scale Krylov inner solves wait for a
 ///   future session.
-/// - **Reflection technique** (BCL §2 / FIG.2). The unconstrained step
-///   is straight-line stepped back to the box boundary, never
-///   reflected off it. Reflection saves ~2-3× iterations on problems
-///   where many components bind (BCL Table 1); defer until a test
-///   case demands it.
 /// - **Explicit trust-region radius `Δ`** with Moré-Sorensen-style
 ///   λ-adaptation (BCL FIG.6). The LM-style μ-update is simpler and
 ///   reuses [`LevenbergMarquardt`](super::LevenbergMarquardt)'s
@@ -163,6 +168,7 @@ pub struct Trf<V, M, F = f64> {
     tau: F,
     rstep: F,
     theta: F,
+    reflection: bool,
     max_inner_attempts: u32,
 
     // Runtime state, populated by `init` and mutated by `next_iter`
@@ -188,13 +194,14 @@ impl<V, M> Default for Trf<V, M> {
 impl<V, M> Trf<V, M> {
     /// `Trf` with the canonical defaults: `tol_grad = 1e-8`,
     /// `tau = 1e-3`, `rstep = 1e-10`, `theta = 0.99995`,
-    /// `max_inner_attempts = 50`.
+    /// `reflection = false`, `max_inner_attempts = 50`.
     pub fn new() -> Self {
         Self {
             tol_grad: 1e-8,
             tau: 1e-3,
             rstep: 1e-10,
             theta: 0.99995,
+            reflection: false,
             max_inner_attempts: 50,
             mu: None,
             nu: 2.0,
@@ -225,7 +232,7 @@ impl<V, M, F: Scalar> Trf<V, M, F> {
 
     /// Strict-interior projection scale at `init`. Components within
     /// `rstep · max(1, |bound|)` of a finite bound are nudged inward.
-    /// Default `1e-10` matches SciPy's `make_strictly_feasible`.
+    /// Default `1e-10` is a small relative nudge off a finite face.
     pub fn with_rstep(mut self, rstep: F) -> Self {
         assert!(rstep > F::zero(), "rstep must be > 0");
         self.rstep = rstep;
@@ -246,6 +253,19 @@ impl<V, M, F: Scalar> Trf<V, M, F> {
         self
     }
 
+    /// Bound-constrained trial selection (BCL §2 / FIG.2). Default
+    /// `false` keeps the historical straight-line `θ τ_max` step-back.
+    ///
+    /// Enable when some coordinates hit a finite face while others
+    /// still have large scaled KKT residuals: repeated `θ`-shrinks of
+    /// the leftover distance overflow Coleman–Li `d² = 1/dist`. With
+    /// this on, a bound-limited Newton step contests truncated,
+    /// reflected, free-set, and Cauchy trials (no extra `MatVec` bound).
+    pub fn with_reflection(mut self, enabled: bool) -> Self {
+        self.reflection = enabled;
+        self
+    }
+
     /// Maximum number of damping bumps inside a single outer iteration
     /// before giving up with [`TerminationReason::SolverFailed`]. Each
     /// bump multiplies μ by ν (initially 2) and doubles ν. Default
@@ -256,6 +276,32 @@ impl<V, M, F: Scalar> Trf<V, M, F> {
         self.max_inner_attempts = n;
         self
     }
+}
+
+/// Largest `α ∈ (0, 1]` (times `theta` if a bound is hit) keeping
+/// `x + α dir` in the open box, then nudge off any face by `rstep`.
+fn trf_open_box_trial<V, F>(
+    x: &V,
+    dir: &V,
+    lower: &V,
+    upper: &V,
+    theta: F,
+    rstep: F,
+) -> V
+where
+    F: Scalar,
+    V: Clone + ScaledAdd<F> + BoxAffineScaling<F>,
+{
+    let tau = x.max_feasible_step(dir, lower, upper);
+    let alpha = if tau >= F::one() {
+        F::one()
+    } else {
+        theta * tau
+    };
+    let mut y = x.clone();
+    y.scaled_add(alpha, dir);
+    y.project_strictly_inside(lower, upper, rstep);
+    y
 }
 
 impl<V, M, F> InitialState<V> for Trf<V, M, F>
@@ -276,9 +322,11 @@ where
         + Jacobian<Jacobian = M>
         + BoxConstraints<Param = V>,
     V: ScaledAdd<F>
+        + ScaleInPlace<F>
         + NormSquared<F>
         + NegInPlace
         + Dot<F>
+        + ComponentDivAssign
         + BoxAffineScaling<F>
         + Clone,
     M: GramMatrix
@@ -427,25 +475,129 @@ where
             }
         }
 
-        // Step-back to the open feasible region. The unconstrained
-        // Newton step h might land on or beyond a face; scale it down
-        // by min(1, θ · τ_max) so the iterate stays strictly inside.
-        let tau_max = state.param.max_feasible_step(
-            &h,
-            problem.inner().lower(),
-            problem.inner().upper(),
-        );
-        let alpha = if tau_max >= F::one() {
-            F::one()
-        } else {
-            self.theta * tau_max
-        };
+        // Trial in the open box. Default: straight-line `θ τ_max`.
+        // With reflection (BCL §2 / FIG.2): contest feasible Newton,
+        // first-hit bounce, free-set Newton, and Cauchy along `-v ⊙ g`
+        // whenever a finite bound lies in the step direction — including
+        // `τ_max ≥ 1` (Coleman–Li often shortens `h` so the full step
+        // stays feasible while still driving a coordinate onto a face).
+        let lower = problem.inner().lower().clone();
+        let upper = problem.inner().upper().clone();
+        let tau_max = state.param.max_feasible_step(&h, &lower, &upper);
+        let h_sq = h.norm_squared();
+        let newton_is_zero = !(h_sq > F::zero() && h_sq.is_finite());
+        let bound_in_direction = tau_max.is_finite();
+        let (x_trial, r_trial, f_trial, used_reflection) =
+            if self.reflection && (bound_in_direction || newton_is_zero) {
+                let mut best: Option<(V, V, F)> = None;
+                let mut consider = |xt: V| -> Result<(), Self::Error> {
+                    let rt = problem.residual(&xt)?;
+                    let ft = half * rt.norm_squared();
+                    if ft.is_finite()
+                        && best.as_ref().is_none_or(|(_, _, bf)| ft < *bf)
+                    {
+                        best = Some((xt, rt, ft));
+                    }
+                    Ok(())
+                };
 
-        // Trial step.
-        let mut x_trial = state.param.clone();
-        x_trial.scaled_add(alpha, &h);
-        let r_trial = problem.residual(&x_trial)?;
-        let f_trial = half * r_trial.norm_squared();
+                consider(trf_open_box_trial(
+                    &state.param,
+                    &h,
+                    &lower,
+                    &upper,
+                    self.theta,
+                    self.rstep,
+                ))?;
+
+                if bound_in_direction && !newton_is_zero {
+                    let mut reflected = h.clone();
+                    reflected.negate_hitting_components(
+                        &state.param,
+                        &lower,
+                        &upper,
+                        tau_max,
+                    );
+                    let mut x_hit = state.param.clone();
+                    let stride = if tau_max >= F::one() {
+                        F::one()
+                    } else {
+                        self.theta * tau_max
+                    };
+                    x_hit.scaled_add(stride, &h);
+                    x_hit.project_strictly_inside(&lower, &upper, self.rstep);
+                    consider(trf_open_box_trial(
+                        &x_hit,
+                        &reflected,
+                        &lower,
+                        &upper,
+                        self.theta,
+                        self.rstep,
+                    ))?;
+
+                    let mut h_free = reflected.clone();
+                    h_free.scaled_add(F::one(), &h);
+                    h_free.scale_in_place(half);
+                    consider(trf_open_box_trial(
+                        &state.param,
+                        &h_free,
+                        &lower,
+                        &upper,
+                        self.theta,
+                        self.rstep,
+                    ))?;
+                    consider(trf_open_box_trial(
+                        &x_hit,
+                        &h_free,
+                        &lower,
+                        &upper,
+                        self.theta,
+                        self.rstep,
+                    ))?;
+                }
+
+                let mut ag = g.clone();
+                ag.component_div_assign(&d_sq);
+                ag.neg_in_place();
+                consider(trf_open_box_trial(
+                    &state.param,
+                    &ag,
+                    &lower,
+                    &upper,
+                    self.theta,
+                    self.rstep,
+                ))?;
+
+                let (xt, _, _) = best
+                    .expect("at least one reflected trial should be finite");
+                let rt = problem.residual(&xt)?;
+                let ft = half * rt.norm_squared();
+                (xt, rt, ft, true)
+            } else if tau_max >= F::one() {
+                let xt = trf_open_box_trial(
+                    &state.param,
+                    &h,
+                    &lower,
+                    &upper,
+                    self.theta,
+                    self.rstep,
+                );
+                let rt = problem.residual(&xt)?;
+                let ft = half * rt.norm_squared();
+                (xt, rt, ft, false)
+            } else {
+                let xt = trf_open_box_trial(
+                    &state.param,
+                    &h,
+                    &lower,
+                    &upper,
+                    self.theta,
+                    self.rstep,
+                );
+                let rt = problem.residual(&xt)?;
+                let ft = half * rt.norm_squared();
+                (xt, rt, ft, false)
+            };
 
         let prev_cost = state
             .cost
@@ -453,20 +605,39 @@ where
 
         // BCL gain ratio with the C-correction (eq. ψ_k from
         // `source.marker.md:138`). Numerator is "actual reduction in
-        // M-model": Δf − ½ s^T C s. Denominator is the predicted
-        // reduction in BCL's *undamped* M-model evaluated at s = α·h,
-        // derived from the Lagrangian (M + μD²) h = −g:
+        // M-model": Δf − ½ s^T C s.
+        //
+        // Straight-line s = α·h uses the Lagrangian identity
+        // (M + μD²) h = −g so the JᵀJ term never needs MatVec:
         //
         //   −ψ_k(α·h) = −α(1 − ½α) h^T g + ½ α² μ ‖D·h‖²
         //
-        // For α = 1 this reduces to ½(μ ‖D·h‖² − h^T g), which mirrors
-        // Nielsen's LM formula with D folded in.
-        let h_t_g = h.dot(&g);
-        let dh_norm_sq = h.weighted_norm_squared(&d_sq);
-        let predicted = -alpha * (F::one() - half * alpha) * h_t_g
-            + half * alpha * alpha * mu * dh_norm_sq;
-        let half_s_t_c_s =
-            half * alpha * alpha * h.weighted_norm_squared(&c_diag);
+        // A reflected / Cauchy / free-set s is not a scalar multiple of
+        // h. Predicted reduction then uses −gᵀs − ½ μ ‖D·s‖² (C stays
+        // in the numerator). That model can be non-positive even when
+        // ½‖r‖² falls, so those trials accept on actual cost decrease
+        // and only use ρ for the Nielsen μ-update when predicted > 0.
+        let (predicted, half_s_t_c_s) = if used_reflection {
+            let mut s = x_trial.clone();
+            s.scaled_add(-F::one(), &state.param);
+            let predicted =
+                -g.dot(&s) - half * mu * s.weighted_norm_squared(&d_sq);
+            let half_s_t_c_s = half * s.weighted_norm_squared(&c_diag);
+            (predicted, half_s_t_c_s)
+        } else {
+            let alpha = if tau_max >= F::one() {
+                F::one()
+            } else {
+                self.theta * tau_max
+            };
+            let h_t_g = h.dot(&g);
+            let dh_norm_sq = h.weighted_norm_squared(&d_sq);
+            let predicted = -alpha * (F::one() - half * alpha) * h_t_g
+                + half * alpha * alpha * mu * dh_norm_sq;
+            let half_s_t_c_s =
+                half * alpha * alpha * h.weighted_norm_squared(&c_diag);
+            (predicted, half_s_t_c_s)
+        };
         let actual = prev_cost - f_trial - half_s_t_c_s;
 
         let rho = if predicted > F::zero() {
@@ -474,15 +645,21 @@ where
         } else {
             F::zero()
         };
+        let accept = if used_reflection {
+            f_trial <= prev_cost
+        } else {
+            rho > F::zero()
+        };
 
-        if rho > F::zero() {
+        if accept {
             // Accept. Update x and cost; adapt μ via Nielsen smooth
             // cubic with β=2, γ=3, p=3 (matches LevenbergMarquardt).
             // Stash the trial residual (now at the new iterate); clear
             // the Jacobian cache since J(x_trial) was not computed.
             state.param = x_trial;
             state.cost = Some(f_trial);
-            let factor = F::one() - (two * rho - F::one()).powi(3);
+            let rho_mu = if predicted > F::zero() { rho } else { F::one() };
+            let factor = F::one() - (two * rho_mu - F::one()).powi(3);
             mu = mu * factor.max(one_third);
             nu = two;
             self.r_cache = Some(r_trial);

@@ -153,6 +153,26 @@ pub trait BoxAffineScaling<F = f64>: Sized {
     ///     analogously.
     ///   * Set `self[i] ← clamp(self[i], lo_inner, hi_inner)`.
     fn project_strictly_inside(&mut self, lower: &Self, upper: &Self, rstep: F);
+
+    /// Negate components of `self` (a search direction) that hit a finite
+    /// bound at stride `tau` from `x` (BCL §2 / FIG.2 first-encounter
+    /// reflection). `tau` is typically
+    /// [`max_feasible_step`](Self::max_feasible_step)`(x, self, lower, upper)`.
+    ///
+    /// # Contract
+    ///
+    /// - **Caller must:** pass `x`, `lower`, `upper` of the same shape as
+    ///   `self`; backends panic on mismatch.
+    /// - **Implementor must:** for each `i`, if the per-component feasible
+    ///   stride equals the binding `tau` (within a small relative
+    ///   tolerance), replace `self[i]` with `-self[i]`.
+    fn negate_hitting_components(
+        &mut self,
+        x: &Self,
+        lower: &Self,
+        upper: &Self,
+        tau: F,
+    );
 }
 
 /// Helper for the case dispatch in `compute_cl_scaling`: writes
@@ -237,5 +257,26 @@ pub(crate) fn max_feasible_step_component<F: Scalar>(
         }
     } else {
         F::infinity()
+    }
+}
+
+/// Negate `step` when this component is a binding hit at stride `tau`.
+#[inline]
+pub(crate) fn negate_if_hitting<F: Scalar>(
+    step: F,
+    x: F,
+    lower: F,
+    upper: F,
+    tau: F,
+) -> F {
+    if !tau.is_finite() {
+        return step;
+    }
+    let t = max_feasible_step_component(x, step, lower, upper);
+    let tol = F::from_f64(1e-12).unwrap();
+    if t.is_finite() && t <= tau * (F::one() + tol) {
+        -step
+    } else {
+        step
     }
 }
