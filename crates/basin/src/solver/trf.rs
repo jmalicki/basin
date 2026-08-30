@@ -1,9 +1,9 @@
 use crate::core::constraint::BoxConstraints;
 use crate::core::inner::InitialState;
 use crate::core::math::{
-    AddDiagonalVectorInPlace, BoxAffineScaling, ComponentDivAssign, Dot,
-    GramMatrix, LinearSolveSpd, MatTransposeVec, MaxDiagonal, NegInPlace,
-    NormSquared, Scalar, ScaleInPlace, ScaledAdd,
+    AddDiagonalVectorInPlace, BoxAffineScaling, ComponentDivAssign, ComponentMulAssign,
+    Dot, GramMatrix, LinearSolveSpd, MatTransposeVec, MaxDiagonal, NegInPlace,
+    NormSquared, Scalar, ScaledAdd,
 };
 use crate::core::problem::{Jacobian, Problem, Residual};
 use crate::core::solver::Solver;
@@ -65,14 +65,14 @@ use crate::core::termination::TerminationReason;
 ///   (`D` is undefined on a finite face).
 /// - Optional bound handling behind
 ///   [`with_reflection`](Self::with_reflection) (default **off**): BCL
-///   §2 / FIG.2, adapted to Nielsen `μ` in place of an explicit `Δ`.
-///   When the Newton step points at a finite face (even if Coleman–Li
-///   damping already shortened it so `τ_max ≥ 1`), contest (i) the
-///   feasible Newton step, (ii) a first-hit bounce, (iii) the free-set
-///   continuation (nearly-binding components of `h` zeroed), and
-///   (iv) the constrained Cauchy step along `-v ⊙ g`. Pick the trial
-///   with smallest `½‖r‖²`. (iii) and (iv) let free coordinates move
-///   while a subset of bounds are active.
+///   §2 / TR 93-1342 step selection when the Newton step would leave
+///   the open box. Contest (i) the `θ`-truncated Newton step, (ii) a
+///   hat-space first-hit bounce with reflected remainder, and (iii) the
+///   constrained Cauchy step along `-g ⊘ d²`. Pick the trial with
+///   smallest quadratic model `ψ(s) = gᵀs + ½ sᵀ C s`; one residual
+///   evaluation at the chosen point. Accept/reject uses the usual
+///   Nielsen `ρ` with a `ψ`-based predicted reduction (no extra
+///   `MatVec`).
 /// - First-order optimality termination via `‖v ⊙ Jᵀr‖_∞ ≤ tol_grad`.
 ///
 /// What it does **not** ship:
@@ -253,14 +253,15 @@ impl<V, M, F: Scalar> Trf<V, M, F> {
         self
     }
 
-    /// Bound-constrained trial selection (BCL §2 / FIG.2). Default
+    /// Bound-constrained trial selection (BCL §2 / TR 93-1342). Default
     /// `false` keeps the historical straight-line `θ τ_max` step-back.
     ///
     /// Enable when some coordinates hit a finite face while others
     /// still have large scaled KKT residuals: repeated `θ`-shrinks of
     /// the leftover distance overflow Coleman–Li `d² = 1/dist`. With
-    /// this on, a bound-limited Newton step contests truncated,
-    /// reflected, free-set, and Cauchy trials (no extra `MatVec` bound).
+    /// this on, a bound-limited Newton step (`τ_max < 1`) contests
+    /// truncated Newton, hat-space bounce, and Cauchy trials by `ψ`,
+    /// then accepts via Nielsen `ρ` (no extra `MatVec` bound).
     pub fn with_reflection(mut self, enabled: bool) -> Self {
         self.reflection = enabled;
         self
@@ -304,6 +305,161 @@ where
     y
 }
 
+/// True when BCL §2 step contest applies: reflection on and `x + h`
+/// would leave the open box.
+fn trf_should_contest_reflection<F: Scalar>(reflection: bool, tau_max: F) -> bool {
+    reflection && tau_max < F::one()
+}
+
+/// Cheap M-model predicted decrease for bound-limited step selection
+/// (no JᵀJ MatVec): `−gᵀs − ½μ‖Ds‖² − ½sᵀCs`. Larger is better.
+fn trf_m_model_score<V, F>(
+    g: &V,
+    d_sq: &V,
+    c_diag: &V,
+    step: &V,
+    mu: F,
+    half: F,
+) -> F
+where
+    F: Scalar,
+    V: Dot<F> + BoxAffineScaling<F>,
+{
+    -g.dot(step)
+        - half * mu * step.weighted_norm_squared(d_sq)
+        - half * step.weighted_norm_squared(c_diag)
+}
+
+/// Constrained Cauchy direction `−g ⊘ d²` (BCL / SciPy `ag`).
+fn trf_cauchy_direction<V, F>(g: &V, d_sq: &V) -> V
+where
+    V: Clone + ComponentDivAssign + NegInPlace,
+{
+    let mut ag = g.clone();
+    ag.component_div_assign(d_sq);
+    ag.neg_in_place();
+    ag
+}
+
+/// Reflected search direction in original space: flip `p_h = D h` at the
+/// first face hit, return `r = D⁻¹ p_h`.
+fn trf_hat_bounce_direction<V, F>(
+    h: &V,
+    x: &V,
+    d_sq: &V,
+    lower: &V,
+    upper: &V,
+    tau_max: F,
+) -> V
+where
+    F: Scalar,
+    V: Clone + ComponentMulAssign + ComponentDivAssign + BoxAffineScaling<F>,
+{
+    let mut sqrt_d = d_sq.clone();
+    V::fill_sqrt_d_sq(d_sq, &mut sqrt_d);
+    let mut p_h = h.clone();
+    p_h.component_mul_assign(&sqrt_d);
+    p_h.negate_hitting_components(x, lower, upper, tau_max);
+    let mut r = p_h;
+    r.component_div_assign(&sqrt_d);
+    r
+}
+
+/// Among truncated Newton, hat bounce, and Cauchy trials, pick the largest
+/// [`trf_m_model_score`]. Falls back to truncated Newton if none are finite.
+fn trf_select_reflection_trial<V, F>(
+    x: &V,
+    h: &V,
+    g: &V,
+    d_sq: &V,
+    c_diag: &V,
+    lower: &V,
+    upper: &V,
+    tau_max: F,
+    theta: F,
+    rstep: F,
+    mu: F,
+    half: F,
+) -> V
+where
+    F: Scalar,
+    V: Clone
+        + ScaledAdd<F>
+        + ComponentDivAssign
+        + ComponentMulAssign
+        + NegInPlace
+        + Dot<F>
+        + BoxAffineScaling<F>
+        + NormSquared<F>,
+{
+    let mut best: Option<(V, F)> = None;
+    let consider = |x_trial: V, best: &mut Option<(V, F)>| {
+        let s = trf_step_displacement(x, &x_trial);
+        let score = trf_m_model_score(g, d_sq, c_diag, &s, mu, half);
+        if score.is_finite() && best.as_ref().is_none_or(|(_, bs)| score > *bs) {
+            *best = Some((x_trial, score));
+        }
+    };
+
+    let truncated = trf_open_box_trial(x, h, lower, upper, theta, rstep);
+    consider(truncated.clone(), &mut best);
+
+    let h_sq = h.norm_squared();
+    if h_sq > F::zero() && h_sq.is_finite() {
+        let r = trf_hat_bounce_direction(h, x, d_sq, lower, upper, tau_max);
+        let mut x_on_bound = x.clone();
+        x_on_bound.scaled_add(tau_max, h);
+        consider(
+            trf_open_box_trial(&x_on_bound, &r, lower, upper, theta, rstep),
+            &mut best,
+        );
+    }
+
+    let ag = trf_cauchy_direction::<V, F>(g, d_sq);
+    consider(
+        trf_open_box_trial(x, &ag, lower, upper, theta, rstep),
+        &mut best,
+    );
+
+    best.map(|(x_trial, _)| x_trial).unwrap_or(truncated)
+}
+
+/// Accept/reject after a trial step (Nielsen `ρ`, with reflection fallback).
+fn trf_accepts_trial<F: Scalar>(
+    rho: F,
+    f_trial: F,
+    prev_cost: F,
+    used_reflection: bool,
+) -> bool {
+    if used_reflection {
+        rho > F::zero() || f_trial <= prev_cost
+    } else {
+        rho > F::zero()
+    }
+}
+
+/// BCL quadratic model `ψ(s) = gᵀs + ½ sᵀ C s` (TR 93-1342 p.11). Unit-tested
+/// alongside the M-model score used for step selection.
+#[allow(dead_code)]
+fn trf_psi_model<V, F>(g: &V, c_diag: &V, step: &V, half: F) -> F
+where
+    F: Scalar,
+    V: Dot<F> + BoxAffineScaling<F>,
+{
+    g.dot(step) + half * step.weighted_norm_squared(c_diag)
+}
+
+/// Displacement `s = x_trial − x`.
+fn trf_step_displacement<V, F>(x: &V, x_trial: &V) -> V
+where
+    F: Scalar,
+    V: Clone + ScaledAdd<F>,
+{
+    let mut s = x_trial.clone();
+    s.scaled_add(-F::one(), x);
+    s
+}
+
 impl<V, M, F> InitialState<V> for Trf<V, M, F>
 where
     F: Scalar,
@@ -322,11 +478,11 @@ where
         + Jacobian<Jacobian = M>
         + BoxConstraints<Param = V>,
     V: ScaledAdd<F>
-        + ScaleInPlace<F>
+        + ComponentDivAssign
+        + ComponentMulAssign
         + NormSquared<F>
         + NegInPlace
         + Dot<F>
-        + ComponentDivAssign
         + BoxAffineScaling<F>
         + Clone,
     M: GramMatrix
@@ -476,128 +632,47 @@ where
         }
 
         // Trial in the open box. Default: straight-line `θ τ_max`.
-        // With reflection (BCL §2 / FIG.2): contest feasible Newton,
-        // first-hit bounce, free-set Newton, and Cauchy along `-v ⊙ g`
-        // whenever a finite bound lies in the step direction — including
-        // `τ_max ≥ 1` (Coleman–Li often shortens `h` so the full step
-        // stays feasible while still driving a coordinate onto a face).
+        // With reflection (BCL §2 / TR 93-1342 p.11): when `x + h`
+        // would leave the open box, contest truncated Newton, hat-space
+        // bounce with reflected remainder, and Cauchy; pick by `ψ`.
         let lower = problem.inner().lower().clone();
         let upper = problem.inner().upper().clone();
         let tau_max = state.param.max_feasible_step(&h, &lower, &upper);
-        let h_sq = h.norm_squared();
-        let newton_is_zero = !(h_sq > F::zero() && h_sq.is_finite());
-        let bound_in_direction = tau_max.is_finite();
-        let (x_trial, r_trial, f_trial, used_reflection) =
-            if self.reflection && (bound_in_direction || newton_is_zero) {
-                let mut best: Option<(V, V, F)> = None;
-                let mut consider = |xt: V| -> Result<(), Self::Error> {
-                    let rt = problem.residual(&xt)?;
-                    let ft = half * rt.norm_squared();
-                    if ft.is_finite()
-                        && best.as_ref().is_none_or(|(_, _, bf)| ft < *bf)
-                    {
-                        best = Some((xt, rt, ft));
-                    }
-                    Ok(())
-                };
-
-                consider(trf_open_box_trial(
-                    &state.param,
-                    &h,
-                    &lower,
-                    &upper,
-                    self.theta,
-                    self.rstep,
-                ))?;
-
-                if bound_in_direction && !newton_is_zero {
-                    let mut reflected = h.clone();
-                    reflected.negate_hitting_components(
+        let (x_trial, used_reflection) =
+            if trf_should_contest_reflection(self.reflection, tau_max) {
+                (
+                    trf_select_reflection_trial(
                         &state.param,
+                        &h,
+                        &g,
+                        &d_sq,
+                        &c_diag,
                         &lower,
                         &upper,
                         tau_max,
-                    );
-                    let mut x_hit = state.param.clone();
-                    let stride = if tau_max >= F::one() {
-                        F::one()
-                    } else {
-                        self.theta * tau_max
-                    };
-                    x_hit.scaled_add(stride, &h);
-                    x_hit.project_strictly_inside(&lower, &upper, self.rstep);
-                    consider(trf_open_box_trial(
-                        &x_hit,
-                        &reflected,
-                        &lower,
-                        &upper,
                         self.theta,
                         self.rstep,
-                    ))?;
-
-                    let mut h_free = reflected.clone();
-                    h_free.scaled_add(F::one(), &h);
-                    h_free.scale_in_place(half);
-                    consider(trf_open_box_trial(
-                        &state.param,
-                        &h_free,
-                        &lower,
-                        &upper,
-                        self.theta,
-                        self.rstep,
-                    ))?;
-                    consider(trf_open_box_trial(
-                        &x_hit,
-                        &h_free,
-                        &lower,
-                        &upper,
-                        self.theta,
-                        self.rstep,
-                    ))?;
-                }
-
-                let mut ag = g.clone();
-                ag.component_div_assign(&d_sq);
-                ag.neg_in_place();
-                consider(trf_open_box_trial(
-                    &state.param,
-                    &ag,
-                    &lower,
-                    &upper,
-                    self.theta,
-                    self.rstep,
-                ))?;
-
-                let (xt, _, _) = best
-                    .expect("at least one reflected trial should be finite");
-                let rt = problem.residual(&xt)?;
-                let ft = half * rt.norm_squared();
-                (xt, rt, ft, true)
-            } else if tau_max >= F::one() {
-                let xt = trf_open_box_trial(
-                    &state.param,
-                    &h,
-                    &lower,
-                    &upper,
-                    self.theta,
-                    self.rstep,
-                );
-                let rt = problem.residual(&xt)?;
-                let ft = half * rt.norm_squared();
-                (xt, rt, ft, false)
+                        mu,
+                        half,
+                    ),
+                    true,
+                )
             } else {
-                let xt = trf_open_box_trial(
-                    &state.param,
-                    &h,
-                    &lower,
-                    &upper,
-                    self.theta,
-                    self.rstep,
-                );
-                let rt = problem.residual(&xt)?;
-                let ft = half * rt.norm_squared();
-                (xt, rt, ft, false)
+                (
+                    trf_open_box_trial(
+                        &state.param,
+                        &h,
+                        &lower,
+                        &upper,
+                        self.theta,
+                        self.rstep,
+                    ),
+                    false,
+                )
             };
+
+        let r_trial = problem.residual(&x_trial)?;
+        let f_trial = half * r_trial.norm_squared();
 
         let prev_cost = state
             .cost
@@ -612,14 +687,11 @@ where
         //
         //   −ψ_k(α·h) = −α(1 − ½α) h^T g + ½ α² μ ‖D·h‖²
         //
-        // A reflected / Cauchy / free-set s is not a scalar multiple of
-        // h. Predicted reduction then uses −gᵀs − ½ μ ‖D·s‖² (C stays
-        // in the numerator). That model can be non-positive even when
-        // ½‖r‖² falls, so those trials accept on actual cost decrease
-        // and only use ρ for the Nielsen μ-update when predicted > 0.
+        // A reflected / Cauchy s is not a scalar multiple of h.
+        // Predicted reduction uses −gᵀs − ½ μ ‖D·s‖² (C stays in
+        // the numerator); accept when ρ > 0.
         let (predicted, half_s_t_c_s) = if used_reflection {
-            let mut s = x_trial.clone();
-            s.scaled_add(-F::one(), &state.param);
+            let s = trf_step_displacement(&state.param, &x_trial);
             let predicted =
                 -g.dot(&s) - half * mu * s.weighted_norm_squared(&d_sq);
             let half_s_t_c_s = half * s.weighted_norm_squared(&c_diag);
@@ -645,11 +717,7 @@ where
         } else {
             F::zero()
         };
-        let accept = if used_reflection {
-            f_trial <= prev_cost
-        } else {
-            rho > F::zero()
-        };
+        let accept = trf_accepts_trial(rho, f_trial, prev_cost, used_reflection);
 
         if accept {
             // Accept. Update x and cost; adapt μ via Nielsen smooth
@@ -677,5 +745,204 @@ where
         self.mu = Some(mu);
         self.nu = nu;
         Ok((state, None))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const THETA: f64 = 0.99995;
+    const RSTEP: f64 = 1e-10;
+
+    #[test]
+    fn should_contest_reflection_only_when_enabled_and_tau_below_one() {
+        assert!(!trf_should_contest_reflection(false, 0.5));
+        assert!(!trf_should_contest_reflection(true, 1.0));
+        assert!(!trf_should_contest_reflection(true, 1.0001));
+        assert!(trf_should_contest_reflection(true, 0.999));
+    }
+
+    #[test]
+    fn m_model_score_matches_hand_formula() {
+        let g = vec![2.0, -1.0];
+        let d_sq = vec![4.0, 1.0];
+        let c_diag = vec![0.5, 2.0];
+        let s = vec![0.3, -0.4];
+        let mu = 0.1;
+        let half = 0.5;
+        let expected: f64 = -g.dot(&s)
+            - half * mu * s.weighted_norm_squared(&d_sq)
+            - half * s.weighted_norm_squared(&c_diag);
+        assert!(
+            (trf_m_model_score(&g, &d_sq, &c_diag, &s, mu, half) - expected).abs()
+                < 1e-12
+        );
+    }
+
+    #[test]
+    fn psi_model_matches_hand_formula() {
+        let g = vec![1.0, 2.0];
+        let c_diag = vec![0.25, 0.5];
+        let s = vec![-0.2, 0.3];
+        let half = 0.5;
+        let expected: f64 = g.dot(&s) + half * s.weighted_norm_squared(&c_diag);
+        assert!((trf_psi_model(&g, &c_diag, &s, half) - expected).abs() < 1e-12);
+    }
+
+    #[test]
+    fn open_box_trial_uses_full_step_when_tau_ge_one() {
+        let x = vec![0.0, 0.0];
+        let dir = vec![0.1, 0.1];
+        let lower = vec![-1.0, -1.0];
+        let upper = vec![1.0, 1.0];
+        let y = trf_open_box_trial(&x, &dir, &lower, &upper, THETA, RSTEP);
+        assert!((y[0] - 0.1).abs() < 1e-12);
+        assert!((y[1] - 0.1).abs() < 1e-12);
+    }
+
+    #[test]
+    fn open_box_trial_scales_by_theta_tau_when_face_limited() {
+        // x = 0, dir = (1, 2), box [-1, 1]² → τ = 0.5, α = θ·τ.
+        let x = vec![0.0, 0.0];
+        let dir = vec![1.0, 2.0];
+        let lower = vec![-1.0, -1.0];
+        let upper = vec![1.0, 1.0];
+        let tau = x.max_feasible_step(&dir, &lower, &upper);
+        let y = trf_open_box_trial(&x, &dir, &lower, &upper, THETA, RSTEP);
+        let alpha = THETA * tau;
+        assert!((y[0] - alpha).abs() < 1e-12);
+        assert!((y[1] - 2.0 * alpha).abs() < 1e-12);
+    }
+
+    #[test]
+    fn open_box_trial_stays_strictly_below_upper_bound() {
+        let x = vec![0.0];
+        let dir = vec![1.0];
+        let lower = vec![0.0];
+        let upper = vec![1.0];
+        let y = trf_open_box_trial(&x, &dir, &lower, &upper, THETA, RSTEP);
+        assert!(y[0] < upper[0]);
+        assert!(y[0] > x[0]);
+    }
+
+    #[test]
+    fn cauchy_direction_is_minus_g_over_d_sq() {
+        let g = vec![2.0, -4.0];
+        let d_sq = vec![0.5, 2.0];
+        let ag = trf_cauchy_direction::<Vec<f64>, f64>(&g, &d_sq);
+        assert!((ag[0] + 4.0).abs() < 1e-12);
+        assert!((ag[1] - 2.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn accepts_trial_on_positive_rho_or_reflection_stationary_step() {
+        assert!(trf_accepts_trial(0.5, 1.0, 2.0, false));
+        assert!(!trf_accepts_trial(0.0, 2.0, 1.0, false));
+        assert!(trf_accepts_trial(0.0, 1.0, 2.0, true));
+        assert!(!trf_accepts_trial(0.0, 2.0, 1.0, true));
+    }
+
+    #[test]
+    fn select_reflection_trial_picks_highest_m_model_score() {
+        let x = vec![0.5, 0.0];
+        let h = vec![1.0, 2.0];
+        let g = vec![-1.0, -1.0];
+        let lower = vec![0.0, -2.0];
+        let upper = vec![1.0, 2.0];
+        let mut d_sq = x.clone();
+        let mut c_diag = x.clone();
+        x.compute_cl_scaling(&g, &lower, &upper, &mut d_sq, &mut c_diag);
+        let tau = x.max_feasible_step(&h, &lower, &upper);
+
+        let truncated =
+            trf_open_box_trial(&x, &h, &lower, &upper, THETA, RSTEP);
+        let cauchy = trf_open_box_trial(
+            &x,
+            &trf_cauchy_direction::<Vec<f64>, f64>(&g, &d_sq),
+            &lower,
+            &upper,
+            THETA,
+            RSTEP,
+        );
+        let s_trunc = trf_step_displacement(&x, &truncated);
+        let s_cauchy = trf_step_displacement(&x, &cauchy);
+        let score_trunc =
+            trf_m_model_score(&g, &d_sq, &c_diag, &s_trunc, 0.01, 0.5);
+        let score_cauchy =
+            trf_m_model_score(&g, &d_sq, &c_diag, &s_cauchy, 0.01, 0.5);
+
+        let picked = trf_select_reflection_trial(
+            &x, &h, &g, &d_sq, &c_diag, &lower, &upper, tau, THETA, RSTEP,
+            0.01, 0.5,
+        );
+        let s_picked = trf_step_displacement(&x, &picked);
+        let score_picked =
+            trf_m_model_score(&g, &d_sq, &c_diag, &s_picked, 0.01, 0.5);
+        let best = score_trunc.max(score_cauchy);
+        assert!((score_picked - best).abs() < 1e-9, "score_picked = {score_picked}, best = {best}");
+    }
+
+    #[test]
+    fn hat_bounce_uses_hat_stride_for_binding_set() {
+        // With anisotropic d², the first face hit is determined from p_h = D h,
+        // not h. Here p_h = (2, 2) so both components bind at τ = 0.5; an
+        // x-space flip would only negate component 1.
+        let x = vec![0.0, 0.0];
+        let h = vec![1.0, 2.0];
+        let lower = vec![-1.0, -1.0];
+        let upper = vec![1.0, 1.0];
+        let tau = x.max_feasible_step(&h, &lower, &upper);
+        let d_sq = vec![4.0, 1.0];
+
+        let mut x_flip = h.clone();
+        x_flip.negate_hitting_components(&x, &lower, &upper, tau);
+        let hat = trf_hat_bounce_direction(&h, &x, &d_sq, &lower, &upper, tau);
+
+        assert!((x_flip[0] - 1.0_f64).abs() < 1e-12);
+        assert!((x_flip[1] + 2.0_f64).abs() < 1e-12);
+        assert!((hat[0] + 1.0_f64).abs() < 1e-12);
+        assert!((hat[1] + 2.0_f64).abs() < 1e-12);
+    }
+
+    #[test]
+    fn hat_bounce_matches_x_flip_when_d_sq_is_uniform() {
+        let x = vec![0.0, 0.0];
+        let h = vec![1.0, 2.0];
+        let lower = vec![-1.0, -1.0];
+        let upper = vec![1.0, 1.0];
+        let tau = x.max_feasible_step(&h, &lower, &upper);
+        let d_sq = vec![1.0, 1.0];
+
+        let mut x_flip = h.clone();
+        x_flip.negate_hitting_components(&x, &lower, &upper, tau);
+        let hat = trf_hat_bounce_direction(&h, &x, &d_sq, &lower, &upper, tau);
+        assert_eq!(hat, x_flip);
+    }
+
+    #[test]
+    fn reflected_trial_differs_from_truncated_newton_on_face_limited_step() {
+        let x = vec![0.5, 0.0];
+        let h = vec![1.0, 2.0];
+        let g = vec![-1.0, -1.0];
+        let lower = vec![0.0, -2.0];
+        let upper = vec![1.0, 2.0];
+        let mut d_sq = x.clone();
+        let mut c_diag = x.clone();
+        x.compute_cl_scaling(&g, &lower, &upper, &mut d_sq, &mut c_diag);
+        let tau = x.max_feasible_step(&h, &lower, &upper);
+        assert!(tau < 1.0);
+
+        let truncated =
+            trf_open_box_trial(&x, &h, &lower, &upper, THETA, RSTEP);
+        let r = trf_hat_bounce_direction(&h, &x, &d_sq, &lower, &upper, tau);
+        let mut x_on_bound = x.clone();
+        x_on_bound[0] += tau * h[0];
+        x_on_bound[1] += tau * h[1];
+        let reflected = trf_open_box_trial(
+            &x_on_bound, &r, &lower, &upper, THETA, RSTEP,
+        );
+
+        assert_ne!(truncated, reflected);
     }
 }

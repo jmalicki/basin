@@ -154,6 +154,11 @@ pub trait BoxAffineScaling<F = f64>: Sized {
     ///   * Set `self[i] ← clamp(self[i], lo_inner, hi_inner)`.
     fn project_strictly_inside(&mut self, lower: &Self, upper: &Self, rstep: F);
 
+    /// Write `out[i] = sqrt(d_sq[i])`, the Coleman-Li diagonal `D_ii =
+    /// |v_i|^{-1/2}`. Used to map between original and hat space in
+    /// BCL §2 reflection (`p_h = D h`, `p = D^{-1} p_h`).
+    fn fill_sqrt_d_sq(d_sq: &Self, out: &mut Self);
+
     /// Negate components of `self` (a search direction) that hit a finite
     /// bound at stride `tau` from `x` (BCL §2 / FIG.2 first-encounter
     /// reflection). `tau` is typically

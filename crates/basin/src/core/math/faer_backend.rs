@@ -257,6 +257,17 @@ impl<F: Scalar + faer_traits::ComplexField> BoxAffineScaling<F> for Col<F> {
             .sum()
     }
 
+    fn fill_sqrt_d_sq(d_sq: &Self, out: &mut Self) {
+        assert_eq!(
+            d_sq.nrows(),
+            out.nrows(),
+            "fill_sqrt_d_sq: shape mismatch"
+        );
+        for i in 0..d_sq.nrows() {
+            out[i] = d_sq[i].sqrt();
+        }
+    }
+
     fn project_strictly_inside(
         &mut self,
         lower: &Self,

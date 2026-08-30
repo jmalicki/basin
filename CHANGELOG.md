@@ -4,7 +4,7 @@
 
 ### Features
 - export `AddDiagonalVectorInPlace` and `MaxDiagonal` so out-of-tree `Trf` Jacobian types can implement the damped Gram path
-- optional BCL §2 reflection on `Trf` via `with_reflection` (default off): first-hit bounce, free-set Newton, and Cauchy contest
+- optional BCL §2 reflection on `Trf` via `with_reflection` (default off): hat-space bounce, Cauchy contest, and `ψ`-based step selection when `τ_max < 1`
 
 ## [1.7.0](https://github.com/jolars/basin/compare/v1.6.0...v1.7.0) (2026-08-27)
 

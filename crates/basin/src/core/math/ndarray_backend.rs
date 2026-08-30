@@ -594,6 +594,17 @@ where
         sum
     }
 
+    fn fill_sqrt_d_sq(d_sq: &Self, out: &mut Self) {
+        assert_eq!(
+            d_sq.shape(),
+            out.shape(),
+            "fill_sqrt_d_sq: shape mismatch"
+        );
+        ndarray::Zip::from(out)
+            .and(d_sq)
+            .for_each(|o, &d| *o = d.sqrt());
+    }
+
     fn project_strictly_inside(
         &mut self,
         lower: &Self,

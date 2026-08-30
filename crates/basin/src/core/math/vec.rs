@@ -251,6 +251,17 @@ impl<F: Scalar> BoxAffineScaling<F> for Vec<F> {
             .sum()
     }
 
+    fn fill_sqrt_d_sq(d_sq: &Self, out: &mut Self) {
+        assert_eq!(
+            d_sq.len(),
+            out.len(),
+            "fill_sqrt_d_sq: length mismatch"
+        );
+        for i in 0..d_sq.len() {
+            out[i] = d_sq[i].sqrt();
+        }
+    }
+
     fn project_strictly_inside(
         &mut self,
         lower: &Self,
@@ -461,6 +472,16 @@ mod tests {
         step.negate_hitting_components(&x, &lower, &upper, tau);
         assert!((step[0] - 1.0).abs() < 1e-12);
         assert!((step[1] + 2.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn fill_sqrt_d_sq_matches_manual() {
+        let d_sq: Vec<f64> = vec![0.25, 1.0, 4.0];
+        let mut sqrt_d = vec![0.0; 3];
+        Vec::<f64>::fill_sqrt_d_sq(&d_sq, &mut sqrt_d);
+        assert!((sqrt_d[0] - 0.5).abs() < 1e-12);
+        assert!((sqrt_d[1] - 1.0).abs() < 1e-12);
+        assert!((sqrt_d[2] - 2.0).abs() < 1e-12);
     }
 
     #[test]

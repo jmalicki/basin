@@ -355,6 +355,17 @@ where
             .sum()
     }
 
+    fn fill_sqrt_d_sq(d_sq: &Self, out: &mut Self) {
+        assert_eq!(
+            d_sq.shape(),
+            out.shape(),
+            "fill_sqrt_d_sq: shape mismatch"
+        );
+        for i in 0..d_sq.len() {
+            out[i] = d_sq[i].sqrt();
+        }
+    }
+
     fn project_strictly_inside(
         &mut self,
         lower: &Self,
