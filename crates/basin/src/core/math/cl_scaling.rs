@@ -25,7 +25,7 @@
 //! `V: BoxAffineScaling` bounds resolve to the `f64` impl unchanged,
 //! while individual backends now broaden into other `F: Scalar`.
 
-use super::Scalar;
+use super::{Scalar, VectorIndex, VectorLen};
 
 /// Box-constrained NLLS vector primitives. Implemented for every
 /// vector backend basin ships (`Vec<f64>`, `nalgebra::DVector<f64>`,
@@ -39,7 +39,7 @@ use super::Scalar;
 /// `F` defaults to `f64`, matching the legacy scalar pin; per-backend
 /// impls are generic in `F: Scalar` so [`Trf`](crate::solver::Trf) can
 /// run with `F = f32` once the broader NLLS slice picks it up.
-pub trait BoxAffineScaling<F = f64>: Sized {
+pub trait BoxAffineScaling<F: Scalar = f64>: VectorLen + VectorIndex<F> {
     /// Coleman-Li affine scaling diagonals per Branch-Coleman-Li 1999
     /// eqs (i)–(iv). `self` is the current iterate `x`. After return:
     ///
@@ -153,6 +153,50 @@ pub trait BoxAffineScaling<F = f64>: Sized {
     ///     analogously.
     ///   * Set `self[i] ← clamp(self[i], lo_inner, hi_inner)`.
     fn project_strictly_inside(&mut self, lower: &Self, upper: &Self, rstep: F);
+
+    /// Negate components of `self` (a search direction) that hit a finite
+    /// bound at stride `tau` from `x` (BCL §2 / FIG.2 first-encounter
+    /// reflection). `tau` is typically
+    /// [`max_feasible_step`](Self::max_feasible_step)`(x, self, lower, upper)`.
+    ///
+    /// # Contract
+    ///
+    /// - **Caller must:** pass `x`, `lower`, `upper` of the same shape as
+    ///   `self`; backends panic on shape mismatch.
+    /// - **Default impl:** indexed loop via [`VectorIndex`] calling
+    ///   [`negate_if_hitting`]; dense parameter vectors only (TRF `V`).
+    fn negate_hitting_components(
+        &mut self,
+        x: &Self,
+        lower: &Self,
+        upper: &Self,
+        tau: F,
+    ) {
+        let n = self.vec_len();
+        assert_eq!(n, x.vec_len(), "negate_hitting_components: x length mismatch");
+        assert_eq!(
+            n,
+            lower.vec_len(),
+            "negate_hitting_components: lower length mismatch"
+        );
+        assert_eq!(
+            n,
+            upper.vec_len(),
+            "negate_hitting_components: upper length mismatch"
+        );
+        for i in 0..n {
+            self.set_scalar(
+                i,
+                negate_if_hitting::<F>(
+                    self.get_scalar(i),
+                    x.get_scalar(i),
+                    lower.get_scalar(i),
+                    upper.get_scalar(i),
+                    tau,
+                ),
+            );
+        }
+    }
 }
 
 /// Helper for the case dispatch in `compute_cl_scaling`: writes
@@ -237,5 +281,26 @@ pub(crate) fn max_feasible_step_component<F: Scalar>(
         }
     } else {
         F::infinity()
+    }
+}
+
+/// Negate `step` when this component is a binding hit at stride `tau`.
+#[inline]
+pub(crate) fn negate_if_hitting<F: Scalar>(
+    step: F,
+    x: F,
+    lower: F,
+    upper: F,
+    tau: F,
+) -> F {
+    if !tau.is_finite() {
+        return step;
+    }
+    let t = max_feasible_step_component(x, step, lower, upper);
+    let tol = F::from_f64(1e-12).unwrap();
+    if t.is_finite() && t <= tau * (F::one() + tol) {
+        -step
+    } else {
+        step
     }
 }

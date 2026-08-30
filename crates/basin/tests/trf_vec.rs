@@ -163,3 +163,60 @@ fn trf_caches_residual_and_jacobian_across_iterations() {
         result.state.jacobian_evals()
     );
 }
+
+#[test]
+fn trf_with_reflection_tight_bounds_still_converges_to_box_corner() {
+    // Same corner KKT as `trf_with_tight_bounds_converges_to_box_corner`,
+    // with BCL §2 reflection on. Both coordinates bind together; this
+    // checks the option does not break the all-active path.
+    let problem =
+        BoothBoxedResiduals::<Vec<f64>>::new(vec![-1.0, -1.0], vec![1.0, 1.0]);
+    let result = Executor::new(
+        problem,
+        Trf::new().with_reflection(true),
+        NllsState::new(vec![0.0, 0.0]),
+    )
+    .max_iter(200)
+    .run()
+    .unwrap();
+
+    assert_eq!(result.reason, TerminationReason::SolverConverged);
+    assert!(
+        (result.param()[0] - 1.0).abs() < 1e-3,
+        "x[0] = {}",
+        result.param()[0]
+    );
+    assert!(
+        (result.param()[1] - 1.0).abs() < 1e-3,
+        "x[1] = {}",
+        result.param()[1]
+    );
+}
+
+#[test]
+fn trf_with_reflection_slack_bounds_still_reaches_unconstrained_min() {
+    // Interior minimizer: no face should bind, so reflection is a no-op
+    // on the trial (τ_max = ∞) and must match default TRF.
+    let problem =
+        BoothBoxedResiduals::<Vec<f64>>::new(vec![-5.0, -5.0], vec![5.0, 5.0]);
+    let result = Executor::new(
+        problem,
+        Trf::new().with_reflection(true),
+        NllsState::new(vec![0.0, 0.0]),
+    )
+    .max_iter(50)
+    .run()
+    .unwrap();
+
+    assert_eq!(result.reason, TerminationReason::SolverConverged);
+    assert!(
+        (result.param()[0] - 1.0).abs() < 1e-5,
+        "x[0] = {}",
+        result.param()[0]
+    );
+    assert!(
+        (result.param()[1] - 3.0).abs() < 1e-5,
+        "x[1] = {}",
+        result.param()[1]
+    );
+}

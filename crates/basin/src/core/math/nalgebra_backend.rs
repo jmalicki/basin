@@ -17,9 +17,9 @@ use super::sample::{
     SampleStandardNormal, SampleUniformBox, assert_finite_box,
 };
 use super::{
-    ClampInPlace, ComponentDivAssign, ComponentMaxAssign, ComponentMulAssign,
-    Dot, FloorZerosInPlace, NegInPlace, NormInfinity, NormSquared,
-    ScaleInPlace, ScaledAdd, VectorIndex, VectorLen,
+    ClampInPlace, ComponentDivAssign, ComponentMapInPlace, ComponentMaxAssign,
+    ComponentMulAssign, Dot, FloorZerosInPlace, NegInPlace, NormInfinity,
+    NormSquared, ScaleInPlace, ScaledAdd, VectorIndex, VectorLen,
 };
 
 // `F: Scalar` (basin's alias) bundles `Float + FromPrimitive + Sum + Debug +
@@ -159,6 +159,21 @@ where
             "component_mul_assign: shape mismatch"
         );
         self.zip_apply(other, |x, y| *x = *x * y);
+    }
+}
+
+impl<F, R, C, S> ComponentMapInPlace<F> for Matrix<F, R, C, S>
+where
+    F: Scalar,
+    R: Dim,
+    C: Dim,
+    S: StorageMut<F, R, C>,
+{
+    fn component_map_in_place<G>(&mut self, f: G)
+    where
+        G: Fn(F) -> F,
+    {
+        self.apply(|x| *x = f(*x));
     }
 }
 

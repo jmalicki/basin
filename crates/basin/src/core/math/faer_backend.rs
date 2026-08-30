@@ -19,9 +19,9 @@ use super::sample::{
     SampleStandardNormal, SampleUniformBox, assert_finite_box,
 };
 use super::{
-    ClampInPlace, ComponentDivAssign, ComponentMaxAssign, ComponentMulAssign,
-    Dot, FloorZerosInPlace, NegInPlace, NormInfinity, NormSquared,
-    ScaleInPlace, ScaledAdd, VectorIndex, VectorLen,
+    ClampInPlace, ComponentDivAssign, ComponentMapInPlace, ComponentMaxAssign,
+    ComponentMulAssign, Dot, FloorZerosInPlace, NegInPlace, NormInfinity,
+    NormSquared, ScaleInPlace, ScaledAdd, VectorIndex, VectorLen,
 };
 
 // The vector-tier ops used here (`Col::iter`, `Col::from_fn`, indexing, the
@@ -120,6 +120,15 @@ impl<F: Scalar> ComponentMulAssign for Col<F> {
         );
         faer::zip!(self.as_mut(), other.as_ref())
             .for_each(|faer::unzip!(x, y)| *x = *x * *y);
+    }
+}
+
+impl<F: Scalar> ComponentMapInPlace<F> for Col<F> {
+    fn component_map_in_place<G>(&mut self, f: G)
+    where
+        G: Fn(F) -> F,
+    {
+        faer::zip!(self.as_mut()).for_each(|faer::unzip!(x)| *x = f(*x));
     }
 }
 

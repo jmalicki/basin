@@ -10,9 +10,9 @@ use super::sample::{
     SampleStandardNormal, SampleUniformBox, assert_finite_box,
 };
 use super::{
-    ClampInPlace, ComponentDivAssign, ComponentMaxAssign, ComponentMulAssign,
-    Dot, FloorZerosInPlace, NegInPlace, NormInfinity, NormSquared,
-    ScaleInPlace, ScaledAdd, VectorIndex, VectorLen,
+    ClampInPlace, ComponentDivAssign, ComponentMapInPlace, ComponentMaxAssign,
+    ComponentMulAssign, Dot, FloorZerosInPlace, NegInPlace, NormInfinity,
+    NormSquared, ScaleInPlace, ScaledAdd, VectorIndex, VectorLen,
 };
 
 impl<F: Scalar> ScaledAdd<F> for Vec<F> {
@@ -68,6 +68,17 @@ impl<F: Scalar> ComponentMulAssign for Vec<F> {
         );
         for (x, y) in self.iter_mut().zip(other.iter()) {
             *x = *x * *y;
+        }
+    }
+}
+
+impl<F: Scalar> ComponentMapInPlace<F> for Vec<F> {
+    fn component_map_in_place<G>(&mut self, f: G)
+    where
+        G: Fn(F) -> F,
+    {
+        for x in self.iter_mut() {
+            *x = f(*x);
         }
     }
 }
@@ -423,6 +434,28 @@ mod tests {
         let lower: Vec<f64> = vec![-1.0, -1.0];
         let upper: Vec<f64> = vec![1.0, 1.0];
         assert_eq!(x.max_feasible_step(&step, &lower, &upper), f64::INFINITY);
+    }
+
+    #[test]
+    fn negate_hitting_flips_only_binding_components() {
+        // x = 0, step = (1, 2), box [-1, 1]² → τ = 0.5 on component 1.
+        let x: Vec<f64> = vec![0.0, 0.0];
+        let mut step: Vec<f64> = vec![1.0, 2.0];
+        let lower: Vec<f64> = vec![-1.0, -1.0];
+        let upper: Vec<f64> = vec![1.0, 1.0];
+        let tau = x.max_feasible_step(&step, &lower, &upper);
+        step.negate_hitting_components(&x, &lower, &upper, tau);
+        assert!((step[0] - 1.0).abs() < 1e-12);
+        assert!((step[1] + 2.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn component_map_in_place_applies_unary_op() {
+        let mut v: Vec<f64> = vec![0.25, 1.0, 4.0];
+        v.component_map_in_place(|x| x.sqrt());
+        assert!((v[0] - 0.5).abs() < 1e-12);
+        assert!((v[1] - 1.0).abs() < 1e-12);
+        assert!((v[2] - 2.0).abs() < 1e-12);
     }
 
     #[test]

@@ -12,12 +12,12 @@ use super::sample::{
 };
 use super::{
     AddDiagonalVectorInPlace, ClampInPlace, ComponentDivAssign,
-    ComponentMaxAssign, ComponentMulAssign, Dot, FloorZerosInPlace,
-    GeneralRankOneUpdate, GramMatrix, LinearSolveError, LinearSolveSpd,
-    MatDiagonal, MatTransposeVec, MatVec, MatrixFromDiagonal, MatrixIdentity,
-    MaxDiagonal, NegInPlace, NormInfinity, NormSquared, RankOneUpdate,
-    ScaleInPlace, ScaledAdd, SymmetricEigen, SymmetricEigenError, VectorIndex,
-    VectorLen,
+    ComponentMapInPlace, ComponentMaxAssign, ComponentMulAssign, Dot,
+    FloorZerosInPlace, GeneralRankOneUpdate, GramMatrix, LinearSolveError,
+    LinearSolveSpd, MatDiagonal, MatTransposeVec, MatVec, MatrixFromDiagonal,
+    MatrixIdentity, MaxDiagonal, NegInPlace, NormInfinity, NormSquared,
+    RankOneUpdate, ScaleInPlace, ScaledAdd, SymmetricEigen, SymmetricEigenError,
+    VectorIndex, VectorLen,
 };
 
 impl<F, S, D> ScaledAdd<F> for ArrayBase<S, D>
@@ -407,6 +407,20 @@ where
             "component_mul_assign: shape mismatch"
         );
         self.zip_mut_with(other, |x, y| *x = *x * *y);
+    }
+}
+
+impl<F, S, D> ComponentMapInPlace<F> for ArrayBase<S, D>
+where
+    F: Scalar,
+    S: DataMut<Elem = F>,
+    D: Dimension,
+{
+    fn component_map_in_place<G>(&mut self, f: G)
+    where
+        G: Fn(F) -> F,
+    {
+        self.map_inplace(|x| *x = f(*x));
     }
 }
 
