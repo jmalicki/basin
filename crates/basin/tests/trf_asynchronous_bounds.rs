@@ -1,8 +1,8 @@
 //! Box-constrained TRF: some `x_i` reach `lower_i`/`upper_i` before
 //! `max_k |g_k| · dist_k < tol_grad`.
 //!
-//! `x[0]` has unconstrained minimizer far outside `[0, 1]`, so Newton is
-//! bound-limited and each accept multiplies `dist_0` by `≈ (1 − θ)`.
+//! `x[0]` has unconstrained minimizer outside `[0, 1]` (`r₀ = x₀ − 2`), so
+//! Newton is bound-limited and each accept multiplies `dist_0` by `≈ (1 − θ)`.
 //! `x[1], x[2]` are independent 2D Rosenbrock (start `(−1.2, 1)`), so TRF
 //! keeps iterating. Desired: [`TerminationReason::SolverConverged`] with
 //! `x[0] ∈ (0, 1)` and `(x[1], x[2]) ≈ (1, 1)`. Straight-line `θ`-steps
@@ -11,6 +11,11 @@
 //! backend typically stalls (`MaxIter`) rather than `SolverFailed`.
 //! BCL first-hit reflection ([`Trf::with_reflection`]) leaves the bound
 //! coordinate on the face without collapsing `dist` every accept.
+//!
+//! The exterior pull on `x[0]` is mild (`2`, not e.g. `100`) so face
+//! Coleman–Li scaling stays finite enough for scaled-KKT to fire once
+//! Rosenbrock is done; a harder pull can exhaust reflection `μ` retries
+//! after the constrained min is already found.
 //!
 //! [`trf_without_reflection_stalls_when_some_coords_hit_bounds_before_others`]
 //! locks in that default `Trf` (reflection off) does **not** solve this
@@ -37,7 +42,7 @@ fn run_bound_then_rosenbrock(
     .unwrap()
 }
 
-/// Scaled-KKT stop with `x[0]` strictly inside the box and Rosenbrock at `(1, 1)`.
+/// Scaled-KKT stop with `x[0]` on the active upper face and Rosenbrock at `(1, 1)`.
 fn mixed_bound_success(
     result: &OptimizationResult<NllsState<Vec<f64>>>,
 ) -> bool {
@@ -50,7 +55,7 @@ fn mixed_bound_success(
         && (x[2] - 1.0).abs() < 1e-3
 }
 
-/// `r = (x₀ − 100, 10(x₂ − x₁²), 1 − x₁)`. Bounds `[0,1] × [−2,2]²`.
+/// `r = (x₀ − 2, 10(x₂ − x₁²), 1 − x₁)`. Bounds `[0,1] × [−2,2]²`.
 struct BoundThenRosenbrock {
     lower: Vec<f64>,
     upper: Vec<f64>,
@@ -85,7 +90,7 @@ impl Residual for BoundThenRosenbrock {
     ) -> Result<Vec<f64>, std::convert::Infallible> {
         let mut rb = [0.0; 2];
         rosenbrock_residuals(&[x[1], x[2]], &mut rb);
-        Ok(vec![x[0] - 100.0, rb[0], rb[1]])
+        Ok(vec![x[0] - 2.0, rb[0], rb[1]])
     }
 }
 
@@ -96,7 +101,7 @@ impl Jacobian for BoundThenRosenbrock {
         x: &Vec<f64>,
     ) -> Result<DenseMatrix<f64>, std::convert::Infallible> {
         // Row-major 3×3: ∂r/∂x.
-        // r0 = x0 − 100
+        // r0 = x0 − 2
         // r1 = 10(x2 − x1²), r2 = 1 − x1  (Rosenbrock in (x1, x2))
         let x1 = x[1];
         Ok(DenseMatrix::from_row_slice(

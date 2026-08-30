@@ -2,8 +2,8 @@
 //! live in `trf_vec.rs`. This file covers a 2-D face-plus-interior
 //! residual, a first-step bound hit, and a start already on a face.
 //! Default TRF already solves the separable 2-D instance below. The
-//! 3-D Rosenbrock stall (`trf_asynchronous_bounds.rs`) documents why
-//! default step-back fails; it is not a reflection convergence target.
+//! 3-D Rosenbrock case (`trf_asynchronous_bounds.rs`) is the polarity
+//! pair: default step-back stalls; reflection reaches scaled KKT.
 
 use basin::{
     BoxConstraints, CostFunction, DenseMatrix, Executor, Jacobian, NllsState,
