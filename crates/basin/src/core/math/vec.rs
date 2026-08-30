@@ -4,15 +4,15 @@ use rand_distr::{Distribution, StandardNormal, uniform::SampleUniform};
 use super::Scalar;
 use super::cl_scaling::{
     BoxAffineScaling, cl_scaling_pair, max_feasible_step_component,
-    negate_if_hitting, project_strictly_inside_component,
+    project_strictly_inside_component,
 };
 use super::sample::{
     SampleStandardNormal, SampleUniformBox, assert_finite_box,
 };
 use super::{
-    ClampInPlace, ComponentDivAssign, ComponentMaxAssign, ComponentMulAssign,
-    Dot, FloorZerosInPlace, NegInPlace, NormInfinity, NormSquared,
-    ScaleInPlace, ScaledAdd, VectorIndex, VectorLen,
+    ClampInPlace, ComponentDivAssign, ComponentMapInPlace, ComponentMaxAssign,
+    ComponentMulAssign, Dot, FloorZerosInPlace, NegInPlace, NormInfinity,
+    NormSquared, ScaleInPlace, ScaledAdd, VectorIndex, VectorLen,
 };
 
 impl<F: Scalar> ScaledAdd<F> for Vec<F> {
@@ -68,6 +68,17 @@ impl<F: Scalar> ComponentMulAssign for Vec<F> {
         );
         for (x, y) in self.iter_mut().zip(other.iter()) {
             *x = *x * *y;
+        }
+    }
+}
+
+impl<F: Scalar> ComponentMapInPlace<F> for Vec<F> {
+    fn component_map_in_place<G>(&mut self, f: G)
+    where
+        G: Fn(F) -> F,
+    {
+        for x in self.iter_mut() {
+            *x = f(*x);
         }
     }
 }
@@ -251,17 +262,6 @@ impl<F: Scalar> BoxAffineScaling<F> for Vec<F> {
             .sum()
     }
 
-    fn fill_sqrt_d_sq(d_sq: &Self, out: &mut Self) {
-        assert_eq!(
-            d_sq.len(),
-            out.len(),
-            "fill_sqrt_d_sq: length mismatch"
-        );
-        for i in 0..d_sq.len() {
-            out[i] = d_sq[i].sqrt();
-        }
-    }
-
     fn project_strictly_inside(
         &mut self,
         lower: &Self,
@@ -283,31 +283,6 @@ impl<F: Scalar> BoxAffineScaling<F> for Vec<F> {
             self[i] = project_strictly_inside_component::<F>(
                 self[i], lower[i], upper[i], rstep,
             );
-        }
-    }
-
-    fn negate_hitting_components(
-        &mut self,
-        x: &Self,
-        lower: &Self,
-        upper: &Self,
-        tau: F,
-    ) {
-        let n = self.len();
-        assert_eq!(n, x.len(), "negate_hitting_components: x length mismatch");
-        assert_eq!(
-            n,
-            lower.len(),
-            "negate_hitting_components: lower length mismatch"
-        );
-        assert_eq!(
-            n,
-            upper.len(),
-            "negate_hitting_components: upper length mismatch"
-        );
-        for i in 0..n {
-            self[i] =
-                negate_if_hitting::<F>(self[i], x[i], lower[i], upper[i], tau);
         }
     }
 }
@@ -475,13 +450,12 @@ mod tests {
     }
 
     #[test]
-    fn fill_sqrt_d_sq_matches_manual() {
-        let d_sq: Vec<f64> = vec![0.25, 1.0, 4.0];
-        let mut sqrt_d = vec![0.0; 3];
-        Vec::<f64>::fill_sqrt_d_sq(&d_sq, &mut sqrt_d);
-        assert!((sqrt_d[0] - 0.5).abs() < 1e-12);
-        assert!((sqrt_d[1] - 1.0).abs() < 1e-12);
-        assert!((sqrt_d[2] - 2.0).abs() < 1e-12);
+    fn component_map_in_place_applies_unary_op() {
+        let mut v: Vec<f64> = vec![0.25, 1.0, 4.0];
+        v.component_map_in_place(|x| x.sqrt());
+        assert!((v[0] - 0.5).abs() < 1e-12);
+        assert!((v[1] - 1.0).abs() < 1e-12);
+        assert!((v[2] - 2.0).abs() < 1e-12);
     }
 
     #[test]

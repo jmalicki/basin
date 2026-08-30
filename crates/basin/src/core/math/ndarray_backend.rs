@@ -5,19 +5,19 @@ use rand_distr::{Distribution, StandardNormal, uniform::SampleUniform};
 use super::Scalar;
 use super::cl_scaling::{
     BoxAffineScaling, cl_scaling_pair, max_feasible_step_component,
-    negate_if_hitting, project_strictly_inside_component,
+    project_strictly_inside_component,
 };
 use super::sample::{
     SampleStandardNormal, SampleUniformBox, assert_finite_box,
 };
 use super::{
     AddDiagonalVectorInPlace, ClampInPlace, ComponentDivAssign,
-    ComponentMaxAssign, ComponentMulAssign, Dot, FloorZerosInPlace,
-    GeneralRankOneUpdate, GramMatrix, LinearSolveError, LinearSolveSpd,
-    MatDiagonal, MatTransposeVec, MatVec, MatrixFromDiagonal, MatrixIdentity,
-    MaxDiagonal, NegInPlace, NormInfinity, NormSquared, RankOneUpdate,
-    ScaleInPlace, ScaledAdd, SymmetricEigen, SymmetricEigenError, VectorIndex,
-    VectorLen,
+    ComponentMapInPlace, ComponentMaxAssign, ComponentMulAssign, Dot,
+    FloorZerosInPlace, GeneralRankOneUpdate, GramMatrix, LinearSolveError,
+    LinearSolveSpd, MatDiagonal, MatTransposeVec, MatVec, MatrixFromDiagonal,
+    MatrixIdentity, MaxDiagonal, NegInPlace, NormInfinity, NormSquared,
+    RankOneUpdate, ScaleInPlace, ScaledAdd, SymmetricEigen, SymmetricEigenError,
+    VectorIndex, VectorLen,
 };
 
 impl<F, S, D> ScaledAdd<F> for ArrayBase<S, D>
@@ -410,6 +410,20 @@ where
     }
 }
 
+impl<F, S, D> ComponentMapInPlace<F> for ArrayBase<S, D>
+where
+    F: Scalar,
+    S: DataMut<Elem = F>,
+    D: Dimension,
+{
+    fn component_map_in_place<G>(&mut self, f: G)
+    where
+        G: Fn(F) -> F,
+    {
+        self.map_inplace(|x| *x = f(*x));
+    }
+}
+
 impl<F, S, D> ComponentMaxAssign for ArrayBase<S, D>
 where
     F: Scalar,
@@ -594,17 +608,6 @@ where
         sum
     }
 
-    fn fill_sqrt_d_sq(d_sq: &Self, out: &mut Self) {
-        assert_eq!(
-            d_sq.shape(),
-            out.shape(),
-            "fill_sqrt_d_sq: shape mismatch"
-        );
-        ndarray::Zip::from(out)
-            .and(d_sq)
-            .for_each(|o, &d| *o = d.sqrt());
-    }
-
     fn project_strictly_inside(
         &mut self,
         lower: &Self,
@@ -626,37 +629,6 @@ where
             .and(upper)
             .for_each(|x, &l, &u| {
                 *x = project_strictly_inside_component::<F>(*x, l, u, rstep);
-            });
-    }
-
-    fn negate_hitting_components(
-        &mut self,
-        x: &Self,
-        lower: &Self,
-        upper: &Self,
-        tau: F,
-    ) {
-        assert_eq!(
-            self.shape(),
-            x.shape(),
-            "negate_hitting_components: x shape mismatch"
-        );
-        assert_eq!(
-            self.shape(),
-            lower.shape(),
-            "negate_hitting_components: lower shape mismatch"
-        );
-        assert_eq!(
-            self.shape(),
-            upper.shape(),
-            "negate_hitting_components: upper shape mismatch"
-        );
-        ndarray::Zip::from(self)
-            .and(x)
-            .and(lower)
-            .and(upper)
-            .for_each(|s, &xi, &l, &u| {
-                *s = negate_if_hitting::<F>(*s, xi, l, u, tau);
             });
     }
 }

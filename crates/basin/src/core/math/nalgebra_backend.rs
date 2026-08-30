@@ -5,7 +5,7 @@ use rand_distr::{Distribution, StandardNormal, uniform::SampleUniform};
 use super::Scalar;
 use super::cl_scaling::{
     BoxAffineScaling, cl_scaling_pair, max_feasible_step_component,
-    negate_if_hitting, project_strictly_inside_component,
+    project_strictly_inside_component,
 };
 use super::linalg::{
     AddDiagonalVectorInPlace, DenseMatrixFromFn, GeneralRankOneUpdate,
@@ -17,9 +17,9 @@ use super::sample::{
     SampleStandardNormal, SampleUniformBox, assert_finite_box,
 };
 use super::{
-    ClampInPlace, ComponentDivAssign, ComponentMaxAssign, ComponentMulAssign,
-    Dot, FloorZerosInPlace, NegInPlace, NormInfinity, NormSquared,
-    ScaleInPlace, ScaledAdd, VectorIndex, VectorLen,
+    ClampInPlace, ComponentDivAssign, ComponentMapInPlace, ComponentMaxAssign,
+    ComponentMulAssign, Dot, FloorZerosInPlace, NegInPlace, NormInfinity,
+    NormSquared, ScaleInPlace, ScaledAdd, VectorIndex, VectorLen,
 };
 
 // `F: Scalar` (basin's alias) bundles `Float + FromPrimitive + Sum + Debug +
@@ -159,6 +159,21 @@ where
             "component_mul_assign: shape mismatch"
         );
         self.zip_apply(other, |x, y| *x = *x * y);
+    }
+}
+
+impl<F, R, C, S> ComponentMapInPlace<F> for Matrix<F, R, C, S>
+where
+    F: Scalar,
+    R: Dim,
+    C: Dim,
+    S: StorageMut<F, R, C>,
+{
+    fn component_map_in_place<G>(&mut self, f: G)
+    where
+        G: Fn(F) -> F,
+    {
+        self.apply(|x| *x = f(*x));
     }
 }
 
@@ -355,17 +370,6 @@ where
             .sum()
     }
 
-    fn fill_sqrt_d_sq(d_sq: &Self, out: &mut Self) {
-        assert_eq!(
-            d_sq.shape(),
-            out.shape(),
-            "fill_sqrt_d_sq: shape mismatch"
-        );
-        for i in 0..d_sq.len() {
-            out[i] = d_sq[i].sqrt();
-        }
-    }
-
     fn project_strictly_inside(
         &mut self,
         lower: &Self,
@@ -386,39 +390,6 @@ where
         for ((x, &l), &u) in self.iter_mut().zip(lower.iter()).zip(upper.iter())
         {
             *x = project_strictly_inside_component::<F>(*x, l, u, rstep);
-        }
-    }
-
-    fn negate_hitting_components(
-        &mut self,
-        x: &Self,
-        lower: &Self,
-        upper: &Self,
-        tau: F,
-    ) {
-        let shape = self.shape();
-        assert_eq!(
-            shape,
-            x.shape(),
-            "negate_hitting_components: x shape mismatch"
-        );
-        assert_eq!(
-            shape,
-            lower.shape(),
-            "negate_hitting_components: lower shape mismatch"
-        );
-        assert_eq!(
-            shape,
-            upper.shape(),
-            "negate_hitting_components: upper shape mismatch"
-        );
-        for (((s, &xi), &l), &u) in self
-            .iter_mut()
-            .zip(x.iter())
-            .zip(lower.iter())
-            .zip(upper.iter())
-        {
-            *s = negate_if_hitting::<F>(*s, xi, l, u, tau);
         }
     }
 }

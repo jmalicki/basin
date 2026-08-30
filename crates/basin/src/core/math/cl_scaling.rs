@@ -25,7 +25,7 @@
 //! `V: BoxAffineScaling` bounds resolve to the `f64` impl unchanged,
 //! while individual backends now broaden into other `F: Scalar`.
 
-use super::Scalar;
+use super::{Scalar, VectorIndex, VectorLen};
 
 /// Box-constrained NLLS vector primitives. Implemented for every
 /// vector backend basin ships (`Vec<f64>`, `nalgebra::DVector<f64>`,
@@ -39,7 +39,7 @@ use super::Scalar;
 /// `F` defaults to `f64`, matching the legacy scalar pin; per-backend
 /// impls are generic in `F: Scalar` so [`Trf`](crate::solver::Trf) can
 /// run with `F = f32` once the broader NLLS slice picks it up.
-pub trait BoxAffineScaling<F = f64>: Sized {
+pub trait BoxAffineScaling<F: Scalar = f64>: VectorLen + VectorIndex<F> {
     /// Coleman-Li affine scaling diagonals per Branch-Coleman-Li 1999
     /// eqs (i)–(iv). `self` is the current iterate `x`. After return:
     ///
@@ -154,11 +154,6 @@ pub trait BoxAffineScaling<F = f64>: Sized {
     ///   * Set `self[i] ← clamp(self[i], lo_inner, hi_inner)`.
     fn project_strictly_inside(&mut self, lower: &Self, upper: &Self, rstep: F);
 
-    /// Write `out[i] = sqrt(d_sq[i])`, the Coleman-Li diagonal `D_ii =
-    /// |v_i|^{-1/2}`. Used to map between original and hat space in
-    /// BCL §2 reflection (`p_h = D h`, `p = D^{-1} p_h`).
-    fn fill_sqrt_d_sq(d_sq: &Self, out: &mut Self);
-
     /// Negate components of `self` (a search direction) that hit a finite
     /// bound at stride `tau` from `x` (BCL §2 / FIG.2 first-encounter
     /// reflection). `tau` is typically
@@ -167,17 +162,41 @@ pub trait BoxAffineScaling<F = f64>: Sized {
     /// # Contract
     ///
     /// - **Caller must:** pass `x`, `lower`, `upper` of the same shape as
-    ///   `self`; backends panic on mismatch.
-    /// - **Implementor must:** for each `i`, if the per-component feasible
-    ///   stride equals the binding `tau` (within a small relative
-    ///   tolerance), replace `self[i]` with `-self[i]`.
+    ///   `self`; backends panic on shape mismatch.
+    /// - **Default impl:** indexed loop via [`VectorIndex`] calling
+    ///   [`negate_if_hitting`]; dense parameter vectors only (TRF `V`).
     fn negate_hitting_components(
         &mut self,
         x: &Self,
         lower: &Self,
         upper: &Self,
         tau: F,
-    );
+    ) {
+        let n = self.vec_len();
+        assert_eq!(n, x.vec_len(), "negate_hitting_components: x length mismatch");
+        assert_eq!(
+            n,
+            lower.vec_len(),
+            "negate_hitting_components: lower length mismatch"
+        );
+        assert_eq!(
+            n,
+            upper.vec_len(),
+            "negate_hitting_components: upper length mismatch"
+        );
+        for i in 0..n {
+            self.set_scalar(
+                i,
+                negate_if_hitting::<F>(
+                    self.get_scalar(i),
+                    x.get_scalar(i),
+                    lower.get_scalar(i),
+                    upper.get_scalar(i),
+                    tau,
+                ),
+            );
+        }
+    }
 }
 
 /// Helper for the case dispatch in `compute_cl_scaling`: writes

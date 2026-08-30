@@ -7,7 +7,7 @@ use rand_distr::{Distribution, StandardNormal, uniform::SampleUniform};
 use super::Scalar;
 use super::cl_scaling::{
     BoxAffineScaling, cl_scaling_pair, max_feasible_step_component,
-    negate_if_hitting, project_strictly_inside_component,
+    project_strictly_inside_component,
 };
 use super::linalg::{
     AddDiagonalVectorInPlace, DenseMatrixFromFn, GeneralRankOneUpdate,
@@ -19,9 +19,9 @@ use super::sample::{
     SampleStandardNormal, SampleUniformBox, assert_finite_box,
 };
 use super::{
-    ClampInPlace, ComponentDivAssign, ComponentMaxAssign, ComponentMulAssign,
-    Dot, FloorZerosInPlace, NegInPlace, NormInfinity, NormSquared,
-    ScaleInPlace, ScaledAdd, VectorIndex, VectorLen,
+    ClampInPlace, ComponentDivAssign, ComponentMapInPlace, ComponentMaxAssign,
+    ComponentMulAssign, Dot, FloorZerosInPlace, NegInPlace, NormInfinity,
+    NormSquared, ScaleInPlace, ScaledAdd, VectorIndex, VectorLen,
 };
 
 // The vector-tier ops used here (`Col::iter`, `Col::from_fn`, indexing, the
@@ -120,6 +120,15 @@ impl<F: Scalar> ComponentMulAssign for Col<F> {
         );
         faer::zip!(self.as_mut(), other.as_ref())
             .for_each(|faer::unzip!(x, y)| *x = *x * *y);
+    }
+}
+
+impl<F: Scalar> ComponentMapInPlace<F> for Col<F> {
+    fn component_map_in_place<G>(&mut self, f: G)
+    where
+        G: Fn(F) -> F,
+    {
+        faer::zip!(self.as_mut()).for_each(|faer::unzip!(x)| *x = f(*x));
     }
 }
 
@@ -257,17 +266,6 @@ impl<F: Scalar + faer_traits::ComplexField> BoxAffineScaling<F> for Col<F> {
             .sum()
     }
 
-    fn fill_sqrt_d_sq(d_sq: &Self, out: &mut Self) {
-        assert_eq!(
-            d_sq.nrows(),
-            out.nrows(),
-            "fill_sqrt_d_sq: shape mismatch"
-        );
-        for i in 0..d_sq.nrows() {
-            out[i] = d_sq[i].sqrt();
-        }
-    }
-
     fn project_strictly_inside(
         &mut self,
         lower: &Self,
@@ -289,31 +287,6 @@ impl<F: Scalar + faer_traits::ComplexField> BoxAffineScaling<F> for Col<F> {
             self[i] = project_strictly_inside_component::<F>(
                 self[i], lower[i], upper[i], rstep,
             );
-        }
-    }
-
-    fn negate_hitting_components(
-        &mut self,
-        x: &Self,
-        lower: &Self,
-        upper: &Self,
-        tau: F,
-    ) {
-        let n = self.nrows();
-        assert_eq!(n, x.nrows(), "negate_hitting_components: x shape mismatch");
-        assert_eq!(
-            n,
-            lower.nrows(),
-            "negate_hitting_components: lower shape mismatch"
-        );
-        assert_eq!(
-            n,
-            upper.nrows(),
-            "negate_hitting_components: upper shape mismatch"
-        );
-        for i in 0..n {
-            self[i] =
-                negate_if_hitting::<F>(self[i], x[i], lower[i], upper[i], tau);
         }
     }
 }

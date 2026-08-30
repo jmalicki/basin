@@ -152,6 +152,15 @@ pub trait ComponentMulAssign {
     fn component_mul_assign(&mut self, other: &Self);
 }
 
+/// In-place unary map `self[i] ← f(self[i])`. Dense vector backends only;
+/// crate-private helper for TRF hat-space maps (e.g. `sqrt` for Coleman–Li `D`).
+pub(crate) trait ComponentMapInPlace<F = f64> {
+    /// Apply `f` to every component of `self` in place.
+    fn component_map_in_place<G>(&mut self, f: G)
+    where
+        G: Fn(F) -> F;
+}
+
 /// In-place componentwise maximum `self[i] ← max(self[i], other[i])`.
 /// Levenberg-Marquardt uses this to maintain the monotone running-max
 /// scaling diagonal `D_k = max(D_{k−1}, diag(JᵀJ))` of MINPACK-style

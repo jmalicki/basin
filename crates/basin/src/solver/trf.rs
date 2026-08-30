@@ -1,9 +1,9 @@
 use crate::core::constraint::BoxConstraints;
 use crate::core::inner::InitialState;
 use crate::core::math::{
-    AddDiagonalVectorInPlace, BoxAffineScaling, ComponentDivAssign, ComponentMulAssign,
-    Dot, GramMatrix, LinearSolveSpd, MatTransposeVec, MaxDiagonal, NegInPlace,
-    NormSquared, Scalar, ScaledAdd,
+    AddDiagonalVectorInPlace, BoxAffineScaling, ComponentDivAssign, ComponentMapInPlace,
+    ComponentMulAssign, Dot, GramMatrix, LinearSolveSpd, MatTransposeVec, MaxDiagonal,
+    NegInPlace, NormSquared, Scalar, ScaledAdd,
 };
 use crate::core::problem::{Jacobian, Problem, Residual};
 use crate::core::solver::Solver;
@@ -355,10 +355,14 @@ fn trf_hat_bounce_direction<V, F>(
 ) -> V
 where
     F: Scalar,
-    V: Clone + ComponentMulAssign + ComponentDivAssign + BoxAffineScaling<F>,
+    V: Clone
+        + ComponentMulAssign
+        + ComponentDivAssign
+        + ComponentMapInPlace<F>
+        + BoxAffineScaling<F>,
 {
     let mut sqrt_d = d_sq.clone();
-    V::fill_sqrt_d_sq(d_sq, &mut sqrt_d);
+    sqrt_d.component_map_in_place(|d| d.sqrt());
     let mut p_h = h.clone();
     p_h.component_mul_assign(&sqrt_d);
     p_h.negate_hitting_components(x, lower, upper, tau_max);
@@ -389,6 +393,7 @@ where
         + ScaledAdd<F>
         + ComponentDivAssign
         + ComponentMulAssign
+        + ComponentMapInPlace<F>
         + NegInPlace
         + Dot<F>
         + BoxAffineScaling<F>
@@ -526,6 +531,7 @@ where
     V: ScaledAdd<F>
         + ComponentDivAssign
         + ComponentMulAssign
+        + ComponentMapInPlace<F>
         + NormSquared<F>
         + NegInPlace
         + Dot<F>
