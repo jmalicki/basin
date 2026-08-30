@@ -64,15 +64,16 @@ use crate::core::termination::TerminationReason;
 /// - Strict-interior step-back to keep iterates in the *open* box
 ///   (`D` is undefined on a finite face).
 /// - Optional bound handling behind
-///   [`with_reflection`](Self::with_reflection) (default **off**): BCL
-///   §2 / TR 93-1342 step selection when the Newton step would leave
-///   the open box. Contest (i) the `θ`-truncated Newton step, (ii) a
-///   hat-space first-hit bounce with reflected remainder, and (iii) the
-///   constrained Cauchy step along `-g ⊘ d²`. Pick the trial with
-///   smallest quadratic model `ψ(s) = gᵀs + ½ sᵀ C s`; one residual
-///   evaluation at the chosen point. Accept/reject uses the usual
-///   Nielsen `ρ` with a `ψ`-based predicted reduction (no extra
-///   `MatVec`).
+///   [`with_reflection`](Self::with_reflection) (default **off**). When
+///   `x + h` would leave the open box (`τ_max < 1`; TR 93-1342 p.11 /
+///   BCL FIG.2), contest truncated Newton, hat-space bounce, and
+///   Cauchy `-D⁻²g`; pick by the cheap M-model (no extra `MatVec`);
+///   one residual per attempt. Accept on Nielsen `ρ > 0`, or, when
+///   `ρ ≤ 0` but `½‖r‖²` strictly falls, accept anyway (`μ` unchanged):
+///   the cheap predicted reduction / `C`-numerator can be unusable near
+///   a face. Unsuccessful trials multiply `μ` and re-solve `h` at the
+///   same `x` in this `next_iter`. Cap:
+///   [`with_max_inner_attempts`](Self::with_max_inner_attempts).
 /// - First-order optimality termination via `‖v ⊙ Jᵀr‖_∞ ≤ tol_grad`.
 ///
 /// What it does **not** ship:
@@ -92,12 +93,13 @@ use crate::core::termination::TerminationReason;
 ///
 /// # Failure modes
 ///
-/// - **Cholesky failure under bumped μ.** The damped, scaled Gram
-///   `JᵀJ + diag(c) + μ·diag(d²)` is SPD by construction for `μ > 0`,
-///   so Cholesky should succeed on the first attempt. The retry loop
-///   bumps μ via `μ ← μ·ν, ν ← 2ν` if it doesn't, capped at
-///   [`with_max_inner_attempts`](Self::with_max_inner_attempts) (default 50).
-///   Cap exhaustion or μ overflowing to `inf` returns
+/// - **Cholesky failure or unsuccessful-ρ exhaustion (reflection).**
+///   The damped Gram is SPD for `μ > 0`; Cholesky retries bump
+///   `μ ← μ·ν, ν ← 2ν`. With reflection on, `ρ ≤ 0` uses the same bump
+///   and re-solves `h` (Coleman–Li: shrink the region, new subproblem
+///   at the same iterate). Both share
+///   [`with_max_inner_attempts`](Self::with_max_inner_attempts)
+///   (default 50). Cap exhaustion or `μ` overflowing to `inf` returns
 ///   [`TerminationReason::SolverFailed`].
 /// - **Boundary starting point.** `D` is undefined where `v_i = 0`
 ///   (i.e. on a finite face). [`init`](Solver::init) projects the
@@ -257,11 +259,11 @@ impl<V, M, F: Scalar> Trf<V, M, F> {
     /// `false` keeps the historical straight-line `θ τ_max` step-back.
     ///
     /// Enable when some coordinates hit a finite face while others
-    /// still have large scaled KKT residuals: repeated `θ`-shrinks of
-    /// the leftover distance overflow Coleman–Li `d² = 1/dist`. With
-    /// this on, a bound-limited Newton step (`τ_max < 1`) contests
-    /// truncated Newton, hat-space bounce, and Cauchy trials by `ψ`,
-    /// then accepts via Nielsen `ρ` (no extra `MatVec` bound).
+    /// still have large scaled KKT residuals. With this on: contest
+    /// only if `τ_max < 1`; pick truncated / bounce / Cauchy by the
+    /// M-model; accept if `ρ > 0`, or if `½‖r‖²` strictly decreases
+    /// when `ρ` is unusable; otherwise bump `μ` and re-solve `h` here.
+    /// Cap: [`with_max_inner_attempts`](Self::with_max_inner_attempts).
     pub fn with_reflection(mut self, enabled: bool) -> Self {
         self.reflection = enabled;
         self
@@ -269,9 +271,9 @@ impl<V, M, F: Scalar> Trf<V, M, F> {
 
     /// Maximum number of damping bumps inside a single outer iteration
     /// before giving up with [`TerminationReason::SolverFailed`]. Each
-    /// bump multiplies μ by ν (initially 2) and doubles ν. Default
-    /// `50` is effectively unreachable in practice (μ grows by `2^50 ≈
-    /// 10¹⁵` before bailing). Default `50`.
+    /// bump multiplies μ by ν (initially 2) and doubles ν. Counts
+    /// Cholesky retries and, with reflection on, `ρ ≤ 0` re-solves of
+    /// `h`. Default `50`.
     pub fn with_max_inner_attempts(mut self, n: u32) -> Self {
         assert!(n > 0, "max_inner_attempts must be > 0");
         self.max_inner_attempts = n;
@@ -424,17 +426,61 @@ where
     best.map(|(x_trial, _)| x_trial).unwrap_or(truncated)
 }
 
-/// Accept/reject after a trial step (Nielsen `ρ`, with reflection fallback).
+/// Default TRF: Nielsen `ρ > 0`. Reflection: also accept a strict
+/// decrease in `½‖r‖²` when `ρ ≤ 0` (face-active `C` / cheap predicted
+/// can make the ratio unusable). Stationary `f_trial == prev_cost` is
+/// still a reject so the iterate cannot freeze on a no-op.
 fn trf_accepts_trial<F: Scalar>(
     rho: F,
     f_trial: F,
     prev_cost: F,
-    used_reflection: bool,
+    reflection: bool,
 ) -> bool {
+    if rho > F::zero() {
+        return true;
+    }
+    reflection && f_trial < prev_cost
+}
+
+/// Predicted reduction and `½ sᵀ C s` for the Nielsen gain ratio.
+/// Straight-line `s = α h` uses the `(M + μ D²) h = −g` identity (no
+/// MatVec). A reflected / Cauchy `s` uses `−gᵀs − ½ μ ‖D·s‖²`.
+fn trf_gain_terms<V, F>(
+    used_reflection: bool,
+    x: &V,
+    x_trial: &V,
+    h: &V,
+    g: &V,
+    d_sq: &V,
+    c_diag: &V,
+    tau_max: F,
+    theta: F,
+    mu: F,
+    half: F,
+) -> (F, F)
+where
+    F: Scalar,
+    V: Clone + ScaledAdd<F> + Dot<F> + BoxAffineScaling<F>,
+{
     if used_reflection {
-        rho > F::zero() || f_trial <= prev_cost
+        let s = trf_step_displacement(x, x_trial);
+        let predicted =
+            -g.dot(&s) - half * mu * s.weighted_norm_squared(d_sq);
+        let half_s_t_c_s = half * s.weighted_norm_squared(c_diag);
+        (predicted, half_s_t_c_s)
     } else {
-        rho > F::zero()
+        let alpha = if tau_max >= F::one() {
+            F::one()
+        } else {
+            theta * tau_max
+        };
+        let h_t_g = h.dot(g);
+        let dh_norm_sq = h.weighted_norm_squared(d_sq);
+        let predicted = -alpha * (F::one() - half * alpha) * h_t_g
+            + half * alpha * alpha * mu * dh_norm_sq;
+        let half_s_t_c_s =
+            half * alpha * alpha * h.weighted_norm_squared(c_diag);
+        (predicted, half_s_t_c_s)
     }
 }
 
@@ -592,159 +638,137 @@ where
             .expect("mu not set: Solver::init must run before next_iter");
         let mut nu = self.nu;
 
-        // Inner damping loop: solve (J^TJ + diag(c) + μ·diag(d_sq)) h = −g.
-        // The damped, scaled Gram is SPD by construction for μ > 0; the
-        // retry path matters only for pathological cases where roundoff
-        // breaks SPD-ness at the chosen μ.
+        // Solve (JᵀJ + diag(c) + μ·diag(d_sq)) h = −g. With reflection
+        // on, unsuccessful ρ bumps μ and repeats here (TR 93-1342 /
+        // BCL: shrink the region, new subproblem at the same x). Default
+        // TRF still takes one trial per next_iter.
         let two = F::from_f64(2.0).unwrap();
         let half = F::from_f64(0.5).unwrap();
         let one_third = F::from_f64(1.0 / 3.0).unwrap();
-        let h;
-        let mut attempts: u32 = 0;
-        loop {
-            let mut a_damped = m.clone();
-            // damping_vec = c + μ · d_sq.
-            let mut damping_vec = c_diag.clone();
-            damping_vec.scaled_add(mu, &d_sq);
-            a_damped.add_diagonal_vector_in_place(&damping_vec);
-            match a_damped.solve_spd(&neg_g) {
-                Ok(step) => {
-                    h = step;
-                    break;
-                }
-                Err(_) => {
-                    attempts += 1;
-                    if attempts >= self.max_inner_attempts || !mu.is_finite() {
-                        self.mu = Some(mu);
-                        self.nu = nu;
-                        // State unchanged; restore both caches.
-                        self.r_cache = Some(r);
-                        self.j_cache = Some(j);
-                        return Ok((
-                            state,
-                            Some(TerminationReason::SolverFailed),
-                        ));
-                    }
-                    mu = mu * nu;
-                    nu = nu * two;
-                }
-            }
-        }
-
-        // Trial in the open box. Default: straight-line `θ τ_max`.
-        // With reflection (BCL §2 / TR 93-1342 p.11): when `x + h`
-        // would leave the open box, contest truncated Newton, hat-space
-        // bounce with reflected remainder, and Cauchy; pick by `ψ`.
-        let lower = problem.inner().lower().clone();
-        let upper = problem.inner().upper().clone();
-        let tau_max = state.param.max_feasible_step(&h, &lower, &upper);
-        let (x_trial, used_reflection) =
-            if trf_should_contest_reflection(self.reflection, tau_max) {
-                (
-                    trf_select_reflection_trial(
-                        &state.param,
-                        &h,
-                        &g,
-                        &d_sq,
-                        &c_diag,
-                        &lower,
-                        &upper,
-                        tau_max,
-                        self.theta,
-                        self.rstep,
-                        mu,
-                        half,
-                    ),
-                    true,
-                )
-            } else {
-                (
-                    trf_open_box_trial(
-                        &state.param,
-                        &h,
-                        &lower,
-                        &upper,
-                        self.theta,
-                        self.rstep,
-                    ),
-                    false,
-                )
-            };
-
-        let r_trial = problem.residual(&x_trial)?;
-        let f_trial = half * r_trial.norm_squared();
-
         let prev_cost = state
             .cost
             .expect("cost not set: Solver::init must run before next_iter");
+        let lower = problem.inner().lower().clone();
+        let upper = problem.inner().upper().clone();
+        let mut attempts: u32 = 0;
 
-        // BCL gain ratio with the C-correction (eq. ψ_k from
-        // `source.marker.md:138`). Numerator is "actual reduction in
-        // M-model": Δf − ½ s^T C s.
-        //
-        // Straight-line s = α·h uses the Lagrangian identity
-        // (M + μD²) h = −g so the JᵀJ term never needs MatVec:
-        //
-        //   −ψ_k(α·h) = −α(1 − ½α) h^T g + ½ α² μ ‖D·h‖²
-        //
-        // A reflected / Cauchy s is not a scalar multiple of h.
-        // Predicted reduction uses −gᵀs − ½ μ ‖D·s‖² (C stays in
-        // the numerator); accept when ρ > 0.
-        let (predicted, half_s_t_c_s) = if used_reflection {
-            let s = trf_step_displacement(&state.param, &x_trial);
-            let predicted =
-                -g.dot(&s) - half * mu * s.weighted_norm_squared(&d_sq);
-            let half_s_t_c_s = half * s.weighted_norm_squared(&c_diag);
-            (predicted, half_s_t_c_s)
-        } else {
-            let alpha = if tau_max >= F::one() {
-                F::one()
-            } else {
-                self.theta * tau_max
+        loop {
+            let h = loop {
+                let mut a_damped = m.clone();
+                let mut damping_vec = c_diag.clone();
+                damping_vec.scaled_add(mu, &d_sq);
+                a_damped.add_diagonal_vector_in_place(&damping_vec);
+                match a_damped.solve_spd(&neg_g) {
+                    Ok(step) => break step,
+                    Err(_) => {
+                        attempts += 1;
+                        if attempts >= self.max_inner_attempts
+                            || !mu.is_finite()
+                        {
+                            self.mu = Some(mu);
+                            self.nu = nu;
+                            self.r_cache = Some(r);
+                            self.j_cache = Some(j);
+                            return Ok((
+                                state,
+                                Some(TerminationReason::SolverFailed),
+                            ));
+                        }
+                        mu = mu * nu;
+                        nu = nu * two;
+                    }
+                }
             };
-            let h_t_g = h.dot(&g);
-            let dh_norm_sq = h.weighted_norm_squared(&d_sq);
-            let predicted = -alpha * (F::one() - half * alpha) * h_t_g
-                + half * alpha * alpha * mu * dh_norm_sq;
-            let half_s_t_c_s =
-                half * alpha * alpha * h.weighted_norm_squared(&c_diag);
-            (predicted, half_s_t_c_s)
-        };
-        let actual = prev_cost - f_trial - half_s_t_c_s;
 
-        let rho = if predicted > F::zero() {
-            actual / predicted
-        } else {
-            F::zero()
-        };
-        let accept = trf_accepts_trial(rho, f_trial, prev_cost, used_reflection);
+            // Default: θ τ_max. Reflection: contest only if x+h leaves
+            // the box (τ_max < 1).
+            let tau_max = state.param.max_feasible_step(&h, &lower, &upper);
+            let used_reflection =
+                trf_should_contest_reflection(self.reflection, tau_max);
+            let x_trial = if used_reflection {
+                trf_select_reflection_trial(
+                    &state.param,
+                    &h,
+                    &g,
+                    &d_sq,
+                    &c_diag,
+                    &lower,
+                    &upper,
+                    tau_max,
+                    self.theta,
+                    self.rstep,
+                    mu,
+                    half,
+                )
+            } else {
+                trf_open_box_trial(
+                    &state.param,
+                    &h,
+                    &lower,
+                    &upper,
+                    self.theta,
+                    self.rstep,
+                )
+            };
 
-        if accept {
-            // Accept. Update x and cost; adapt μ via Nielsen smooth
-            // cubic with β=2, γ=3, p=3 (matches LevenbergMarquardt).
-            // Stash the trial residual (now at the new iterate); clear
-            // the Jacobian cache since J(x_trial) was not computed.
-            state.param = x_trial;
-            state.cost = Some(f_trial);
-            let rho_mu = if predicted > F::zero() { rho } else { F::one() };
-            let factor = F::one() - (two * rho_mu - F::one()).powi(3);
-            mu = mu * factor.max(one_third);
-            nu = two;
-            self.r_cache = Some(r_trial);
-            self.j_cache = None;
-        } else {
-            // Reject. Bump μ geometrically; double ν so consecutive
-            // rejections escalate damping faster. Both r and J remain
-            // valid at the unchanged iterate.
+            let r_trial = problem.residual(&x_trial)?;
+            let f_trial = half * r_trial.norm_squared();
+
+            // BCL gain ratio: actual = Δf − ½ sᵀ C s. Straight-line
+            // s = α h uses (M + μ D²) h = −g so JᵀJ never needs MatVec.
+            let (predicted, half_s_t_c_s) = trf_gain_terms(
+                used_reflection,
+                &state.param,
+                &x_trial,
+                &h,
+                &g,
+                &d_sq,
+                &c_diag,
+                tau_max,
+                self.theta,
+                mu,
+                half,
+            );
+            let actual = prev_cost - f_trial - half_s_t_c_s;
+            let rho = if predicted > F::zero() {
+                actual / predicted
+            } else {
+                F::zero()
+            };
+
+            if trf_accepts_trial(rho, f_trial, prev_cost, self.reflection) {
+                state.param = x_trial;
+                state.cost = Some(f_trial);
+                if rho > F::zero() {
+                    let factor = F::one() - (two * rho - F::one()).powi(3);
+                    mu = mu * factor.max(one_third);
+                }
+                nu = two;
+                self.r_cache = Some(r_trial);
+                self.j_cache = None;
+                self.mu = Some(mu);
+                self.nu = nu;
+                return Ok((state, None));
+            }
+
             mu = mu * nu;
             nu = nu * two;
-            self.r_cache = Some(r);
-            self.j_cache = Some(j);
+            if !self.reflection {
+                self.r_cache = Some(r);
+                self.j_cache = Some(j);
+                self.mu = Some(mu);
+                self.nu = nu;
+                return Ok((state, None));
+            }
+            attempts += 1;
+            if attempts >= self.max_inner_attempts || !mu.is_finite() {
+                self.mu = Some(mu);
+                self.nu = nu;
+                self.r_cache = Some(r);
+                self.j_cache = Some(j);
+                return Ok((state, Some(TerminationReason::SolverFailed)));
+            }
         }
-
-        self.mu = Some(mu);
-        self.nu = nu;
-        Ok((state, None))
     }
 }
 
@@ -836,11 +860,12 @@ mod tests {
     }
 
     #[test]
-    fn accepts_trial_on_positive_rho_or_reflection_stationary_step() {
-        assert!(trf_accepts_trial(0.5, 1.0, 2.0, false));
+    fn accepts_trial_when_rho_positive_or_reflection_f_decreases() {
+        assert!(trf_accepts_trial(0.5, 2.0, 1.0, false));
         assert!(!trf_accepts_trial(0.0, 2.0, 1.0, false));
-        assert!(trf_accepts_trial(0.0, 1.0, 2.0, true));
-        assert!(!trf_accepts_trial(0.0, 2.0, 1.0, true));
+        assert!(!trf_accepts_trial(0.0, 1.0, 1.0, true));
+        assert!(trf_accepts_trial(0.0, 0.9, 1.0, true));
+        assert!(!trf_accepts_trial(0.0, 0.9, 1.0, false));
     }
 
     #[test]
